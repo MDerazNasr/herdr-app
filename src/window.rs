@@ -6,6 +6,9 @@
 
 use crate::hc::Core;
 mod corners;
+// Wired into the window in a later commit of this branch.
+#[cfg_attr(not(test), allow(dead_code))]
+mod cursor_trail;
 mod floats;
 mod movable;
 mod pane_drag;
