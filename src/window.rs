@@ -6,11 +6,7 @@
 
 use crate::hc::Core;
 mod corners;
-// Wired into the window in a later commit of this branch.
-#[cfg_attr(not(test), allow(dead_code))]
 mod cursor_trail;
-// Added to the window in a later commit of this branch.
-#[cfg_attr(not(test), allow(dead_code))]
 mod effect_layer;
 mod floats;
 mod movable;
@@ -479,6 +475,8 @@ pub struct AppWindow {
     float_leave: HashMap<String, u64>,
     divider_hover: HashSet<(String, usize)>,
     divider_hover_epoch: u64,
+    /// The cursor trail shared by this window's visible terminals (`cursor_trail`).
+    cursor_trail: Rc<RefCell<cursor_trail::Scene>>,
     divider_window_hovered: bool,
     model: Model,
     /// Terminal views by block id (panes and chrome terminal blocks).
@@ -617,6 +615,7 @@ impl AppWindow {
             float_hover: HashSet::new(),
             float_leave: HashMap::new(),
             divider_hover: HashSet::new(),
+            cursor_trail: Rc::default(),
             divider_hover_epoch: 0,
             divider_window_hovered: true,
             model: Model::default(),
@@ -6145,6 +6144,45 @@ fn shadow(el: Div, s: Option<&str>) -> Div {
     }
 }
 
+impl AppWindow {
+    /// The cursor trail over the panes, below overlays (`cursor_trail`). It
+    /// reads the cursors the visible terminals painted earlier in this same
+    /// frame, so its front is always on the real cursor.
+    fn cursor_trail_layer(&self) -> AnyElement {
+        let scene = self.cursor_trail.clone();
+        let views: Vec<Entity<TerminalView>> = self.terms.values().map(|t| t.view.clone()).collect();
+        effect_layer::effect_layer(move |window, cx| {
+            let size = window.viewport_size();
+            let viewport = cursor_trail::Viewport { width: size.width.into(), height: size.height.into(), scale: window.scale_factor(), zoom: settings::zoom() };
+            let mut scene = scene.borrow_mut();
+            let mut color = None;
+            scene.begin();
+            for view in &views {
+                let terminal = view.read(cx);
+                if !terminal.on_screen_this_frame() {
+                    continue;
+                }
+                let cursor = terminal.painted_cursor().filter(|c| c.focused).map(|c| {
+                    color = Some(c.color);
+                    let (cell, (origin, size)) = (c.cell, c.grid);
+                    let quad = cursor_trail::cursor_quad([cell.origin.x.into(), cell.origin.y.into()], [cell.size.width.into(), cell.size.height.into()], c.shape);
+                    (quad, [origin.x.into(), origin.y.into(), size.width.into(), size.height.into()])
+                });
+                scene.observe(view.entity_id().as_u64() as usize, cursor);
+            }
+            let (Some((quad, true)), Some(color)) = (scene.advance(cx.background_executor().now(), viewport), color) else {
+                return false;
+            };
+            let mut path = PathBuilder::fill();
+            path.add_polygon(&quad.map(|[x, y]| point(px(x), px(y))), true);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+            true
+        })
+    }
+}
+
 impl Render for AppWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::bench::count(&crate::bench::WINDOW);
@@ -6203,6 +6241,11 @@ impl Render for AppWindow {
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
+        let trail = (settings::get().cursor_trail && !cx.reduce_motion()).then(|| self.cursor_trail_layer());
+        if trail.is_none() {
+            // Off: start still next time it's on, rather than from a stale cursor.
+            *self.cursor_trail.borrow_mut() = cursor_trail::Scene::default();
+        }
         div()
             .id("herdr")
             .track_focus(&self.focus)
@@ -6280,6 +6323,7 @@ impl Render for AppWindow {
                 this.finish_divider_drag(window, cx);
             }))
             .child(tree)
+            .children(trail)
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
@@ -10090,5 +10134,151 @@ export default class Probe extends View { render() { return div().child("probe")
             "popup lost its left margin: left = {:?}",
             bounds.left(),
         );
+    }
+
+    // ---- cursor trail -------------------------------------------------------
+
+    #[test]
+    fn the_cursor_trail_follows_focus_across_splits_and_resets_on_a_tab_switch() {
+        in_own_process("cursor_trail_focus");
+    }
+
+    #[test]
+    fn the_cursor_trail_applies_live_and_draws_nothing_when_off() {
+        in_own_process("cursor_trail_live");
+    }
+
+    #[test]
+    fn a_window_resize_resets_the_cursor_trail() {
+        in_own_process("cursor_trail_resize");
+    }
+
+    #[test]
+    fn clicks_reach_the_panes_under_the_cursor_trail() {
+        in_own_process("cursor_trail_clicks");
+    }
+
+    type TrailQuad = [[f32; 2]; 4];
+
+    fn set_cursor_trail(on: bool) {
+        crate::settings::set(crate::settings::Settings { cursor_trail: on, ..(*crate::settings::get()).clone() });
+    }
+
+    /// A window with one space: tab "a" split into panes pa (t1) | pb (t2),
+    /// and tab "b" with pane pc (t3). Tab "a" shows with pa focused and the
+    /// trail `on` (set after the window has read settings.json).
+    fn trail_window<'a>(name: &str, on: bool, cx: &'a mut gpui::TestAppContext) -> Option<(gpui::Entity<super::AppWindow>, &'a mut gpui::VisualTestContext)> {
+        if !running_alone(name) {
+            return None;
+        }
+        let (view, cx) = open_window(cx, "unused", "", serde_json::json!({
+            "id": "main", "type": "block", "content": { "tab": "active" }
+        }));
+        set_cursor_trail(on);
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.update(cx, |this, cx| {
+                this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+                assert!(this.model.split("pa", crate::layout::Axis::Row, "pb", "t2"));
+                this.model.add_tab("s1", crate::model::Tab::new("b", "b", "pc", "t3"));
+                this.model.select_tab("a");
+                assert!(this.model.focus_pane("pa"));
+                this.sync(window, cx);
+            });
+        });
+        trail_draw(cx);
+        Some((view, cx))
+    }
+
+    fn trail_draw(cx: &mut gpui::VisualTestContext) {
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    fn trail_focus(view: &gpui::Entity<super::AppWindow>, pane: &str, cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.focus_pane(pane));
+            this.sync(window, cx);
+        }));
+        trail_draw(cx);
+    }
+
+    /// What the trail last drew from: the quad and whether it was moving.
+    fn trail_drawn(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) -> Option<(TrailQuad, bool)> {
+        cx.update(|_, cx| view.read_with(cx, |this, _| this.cursor_trail.borrow().last()))
+    }
+
+    /// The cell a pane's terminal last painted its cursor in.
+    fn trail_cursor(view: &gpui::Entity<super::AppWindow>, pane: &str, cx: &mut gpui::VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
+        cx.update(|_, cx| view.read_with(cx, |this, cx| this.terms[pane].view.read(cx).painted_cursor().expect("a painted cursor").cell))
+    }
+
+    #[gpui::test]
+    fn cursor_trail_focus(cx: &mut gpui::TestAppContext) {
+        let Some((view, cx)) = trail_window("cursor_trail_focus", true, cx) else { return };
+        let (start, moving) = trail_drawn(&view, cx).expect("the focused pane's cursor");
+        assert!(!moving, "the first observation draws no trail");
+        let left = trail_cursor(&view, "pa", cx);
+        assert_eq!(start[0], [f32::from(left.origin.x), f32::from(left.origin.y)]);
+
+        // Focus moves right to the visible split: the trail crosses the divider,
+        // its front on the new cursor and its tail still at the old one.
+        trail_focus(&view, "pb", cx);
+        let right = trail_cursor(&view, "pb", cx);
+        let (quad, moving) = trail_drawn(&view, cx).expect("a trail");
+        assert!(moving);
+        assert_eq!(quad[1], [f32::from(right.origin.x + right.size.width), f32::from(right.origin.y)], "front on the new cursor");
+        assert!(quad[0][0] < f32::from(right.origin.x), "tail behind, toward the old pane: {quad:?}");
+
+        // A tab switch: the old terminal is no longer visible, so no streak.
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.select_tab("b"));
+            this.sync(window, cx);
+        }));
+        trail_draw(cx);
+        let (_, moving) = trail_drawn(&view, cx).expect("the new tab's cursor");
+        assert!(!moving, "a tab switch resets the trail");
+    }
+
+    #[gpui::test]
+    fn cursor_trail_live(cx: &mut gpui::TestAppContext) {
+        let Some((view, cx)) = trail_window("cursor_trail_live", false, cx) else { return };
+        trail_focus(&view, "pb", cx);
+        assert_eq!(trail_drawn(&view, cx), None, "off: nothing drawn");
+
+        set_cursor_trail(true);
+        cx.update(|window, _| window.refresh());
+        trail_draw(cx);
+        assert!(trail_drawn(&view, cx).is_some_and(|(_, moving)| !moving), "on without a restart, starting still");
+        trail_focus(&view, "pa", cx);
+        assert!(trail_drawn(&view, cx).is_some_and(|(_, moving)| moving));
+
+        set_cursor_trail(false);
+        cx.update(|window, _| window.refresh());
+        trail_draw(cx);
+        assert_eq!(trail_drawn(&view, cx), None, "off again: the trail is gone");
+    }
+
+    #[gpui::test]
+    fn cursor_trail_resize(cx: &mut gpui::TestAppContext) {
+        let Some((view, cx)) = trail_window("cursor_trail_resize", true, cx) else { return };
+        trail_focus(&view, "pb", cx);
+        assert!(trail_drawn(&view, cx).is_some_and(|(_, moving)| moving));
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+        trail_draw(cx);
+        assert!(trail_drawn(&view, cx).is_some_and(|(_, moving)| !moving), "a resize draws no streak");
+    }
+
+    #[gpui::test]
+    fn cursor_trail_clicks(cx: &mut gpui::TestAppContext) {
+        let Some((view, cx)) = trail_window("cursor_trail_clicks", true, cx) else { return };
+        trail_focus(&view, "pb", cx);
+        assert!(trail_drawn(&view, cx).is_some_and(|(_, moving)| moving), "the trail is over the panes");
+        let left = cx.update(|_, cx| view.read_with(cx, |this, _| this.bounds.borrow().get("pa").copied())).expect("pa was painted");
+        cx.simulate_click(left.center(), Default::default());
+        let focused = cx.update(|_, cx| view.read_with(cx, |this, _| this.model.focused_pane()));
+        assert_eq!(focused.as_deref(), Some("pa"), "a click goes through the trail");
     }
 }

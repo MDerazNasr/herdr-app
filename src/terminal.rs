@@ -826,8 +826,6 @@ impl TerminalView {
     }
 
     /// The cursor as this terminal last painted it; None when it drew none.
-    // Read by the window in a later commit of this branch.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn painted_cursor(&self) -> Option<CursorReport> {
         self.grid.borrow().painted_cursor
     }

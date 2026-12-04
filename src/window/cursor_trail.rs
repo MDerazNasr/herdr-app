@@ -111,6 +111,8 @@ pub(super) struct Scene {
     visible: HashSet<usize>,
     focused: Option<(usize, Quad, [f32; 4])>,
     previous: Option<(usize, [f32; 4])>,
+    /// What the last `advance` answered.
+    last: Option<(Quad, bool)>,
 }
 
 impl Scene {
@@ -135,13 +137,21 @@ impl Scene {
         let Some((pane, quad, bounds)) = self.focused else {
             self.trail.reset();
             self.previous = None;
+            self.last = None;
             return None;
         };
         if self.previous.is_some_and(|(old, old_bounds)| !self.visible.contains(&old) || (old == pane && old_bounds != bounds)) {
             self.trail.reset();
         }
         self.previous = Some((pane, bounds));
-        Some(self.trail.advance(quad, now, viewport))
+        self.last = Some(self.trail.advance(quad, now, viewport));
+        self.last
+    }
+
+    /// What the last frame drew from: the quad and whether it was moving.
+    #[cfg(test)]
+    pub(super) fn last(&self) -> Option<(Quad, bool)> {
+        self.last
     }
 }
 
