@@ -980,6 +980,11 @@ What's about the user, never a look:
   Programs that already reorder RTL text, such as terminal Emacs, will show it
   reversed. RTL columns separated by spaces can swap, and some Arabic letters
   may stay disconnected.
+- `cursor_trail` (default `false`): when the focused terminal's cursor moves,
+  a trail in the cursor's color stretches from where it was and shrinks back
+  into it. The front stays on the cursor; the tail catches up in about 0.3 to 0.4 s.
+  It follows focus between visible split panes and resets on a tab switch or
+  resize. Applies live; off while the system asks to reduce motion.
 - `theme`: a theme name or `{light, dark}`; used where the layout sets none.
   The theme picker overrides any layout and stays on that layout.
 - `colors`: theme color overrides (`{"accent":"#ff8800"}`), with the same
