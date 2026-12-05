@@ -1788,8 +1788,7 @@ impl AppWindow {
                 "cursors": cursors,
                 "panes": panes,
             });
-            effects.paint(&input, window, cx);
-            false
+            effects.paint(&input, window, cx)
         }))
     }
 
@@ -9640,12 +9639,12 @@ export default class Fixture extends View {
         let layout = json!({ "id": "root", "type": "row", "effects": ["broken", "nowhere", "glow", "throws"], "children": [] });
         let (view, cx) = open_window(cx, "glow", "", layout);
         let mods = crate::mods::app_dir().join("mods");
-        effect_write(&mods.join("glow"), "export function frame() { return 'ok'; }");
+        effect_write(&mods.join("glow"), "export function frame() { return { ok: true }; }");
         effect_write(&mods.join("broken"), "export function frame( {");
         effect_write(&mods.join("throws"), "export function frame() { throw new Error('bad frame'); }");
         effect_rescan(&view, cx);
 
-        assert_eq!(effect_answers(&view, cx).into_iter().filter(|(_, a)| a == &json!("ok")).count(), 1);
+        assert_eq!(effect_answers(&view, cx).into_iter().filter(|(_, a)| a["ok"] == json!(true)).count(), 1);
         let status = view.update_in(cx, |this, window, cx| this.control(json!({ "status": {} }), window, cx));
         let errors: Vec<String> = serde_json::from_value(status["errors"].clone()).unwrap();
         let about = |name: &str| errors.iter().find(|e| e.starts_with(&format!("mod {name}: effect.js: "))).cloned();
@@ -9747,6 +9746,57 @@ export default class Fixture extends View {
         let terminals: Vec<_> = input["cursors"].as_array().unwrap().iter().map(|c| c["terminal"].clone()).collect();
         assert_eq!(terminals, [json!("t3")]);
         assert_eq!(input["panes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn effect_mods_draw_shapes_and_animate_only_while_they_ask() {
+        in_own_process("effect_output_draws");
+    }
+
+    #[gpui::test]
+    fn effect_output_draws(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_output_draws") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "glow", "", json!({ "id": "root", "type": "row", "effects": ["glow", "bad", "acts"], "children": [] }));
+        let mods = crate::mods::app_dir().join("mods");
+        effect_write(&mods.join("glow"), "let n = 0;\n\
+            export function frame() { n += 1; return { n, animating: n < 12, shapes: [\n\
+              { polygon: [[10, 10], [60, 10], [60, 40]], color: '#ff0000' },\n\
+              { polygon: [[0, 0], [5, 0], [5, 5], [0, 5]], color: '#00ff0080' }] }; }");
+        effect_write(&mods.join("bad"), "export function frame() { return { shapes: 5 }; }");
+        effect_write(&mods.join("acts"), "import { setBadge } from 'herdr';\n\
+            export function frame() { let refused = ''; try { setBadge('1'); } catch (e) { refused = String(e.message ?? e); } return { refused }; }");
+        effect_rescan(&view, cx);
+
+        let calls = |cx: &mut gpui::VisualTestContext| effect_answers(&view, cx).iter().find(|(n, _)| n == "glow").map(|(_, a)| a["n"].as_u64().unwrap());
+        assert!(calls(cx) < Some(12), "the setup drew fewer frames than the effect animates: {:?}", calls(cx));
+
+        // It keeps asking for frames until it says it has settled, then rests.
+        let mut frames = 0;
+        while cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            cx.run_until_parked();
+            frames += 1;
+            assert!(frames < 20, "never settled");
+        }
+        assert!(frames > 0, "animating asked for no frame");
+        assert_eq!(calls(cx), Some(12), "asked frame by frame until animating was false");
+        let settled = calls(cx);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0, "a settled effect requests no frames");
+        assert_eq!(calls(cx), settled);
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 2, "both of glow's shapes were painted; bad drew nothing");
+
+        let status = view.update_in(cx, |this, window, cx| this.control(json!({ "status": {} }), window, cx));
+        let errors: Vec<String> = serde_json::from_value(status["errors"].clone()).unwrap();
+        assert!(errors.iter().any(|e| e.starts_with("mod bad: effect.js: shapes must be a list")), "{errors:?}");
+        let acts = effect_answers(&view, cx).into_iter().find(|(n, _)| n == "acts").expect("acts answered").1;
+        assert!(acts["refused"].as_str().unwrap().contains("while a frame paints"), "{acts}");
+
+        // With reduced motion nothing is asked or drawn.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        effect_draw(cx);
+        assert_eq!(calls(cx), settled);
     }
 
     /// Every number as an f64: JSON from script writes 10.0 as 10.

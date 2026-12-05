@@ -128,6 +128,8 @@ pub(crate) mod quickjs;
 #[cfg(test)]
 pub(crate) use quickjs::ViewType;
 #[cfg(feature = "quickjs")]
+pub(crate) use quickjs::painting;
+#[cfg(feature = "quickjs")]
 pub use quickjs::{
     LoadedApplication, PaintFunction, PreparedModule, ShellRuntime, ViewObject, prepare_paint_module,
 };

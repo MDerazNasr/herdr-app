@@ -47,6 +47,8 @@ pub(super) struct Effects {
     loads: u64,
     /// The first painted frame: `now` counts from here.
     origin: Option<std::time::Instant>,
+    /// Shapes painted in the last frame, across effects.
+    painted: usize,
 }
 
 impl Effects {
@@ -112,26 +114,49 @@ impl Effects {
         self.slots.is_empty()
     }
 
-    /// Asks every loaded effect for this frame. A throw is that effect's
-    /// error until it answers again; the others still run.
-    pub fn paint(&mut self, input: &Value, window: &mut gpui::Window, cx: &mut gpui::App) {
+    /// Asks every loaded effect for this frame and paints what each answers,
+    /// in layout order. A throw or an answer that can't be drawn is that
+    /// effect's error until it answers well again; the others still draw.
+    /// Answers whether any effect asked for another frame.
+    pub fn paint(&mut self, input: &Value, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
+        let mut animating = false;
+        self.painted = 0;
         for slot in &mut self.slots {
             let State::Ready(function) = &slot.state else { continue };
-            match function.call(input, window, cx) {
-                Ok(answer) => {
-                    slot.answer = Some(answer);
+            let output = function.call(input, window, cx).map_err(|e| format!("{e:#}")).and_then(|answer| {
+                let output = parse_output(&answer);
+                slot.answer = Some(answer);
+                output
+            });
+            match output {
+                Ok(output) => {
                     slot.error = None;
+                    animating |= output.animating;
+                    for shape in &output.shapes {
+                        let mut path = gpui::PathBuilder::fill();
+                        let points: Vec<_> = shape.points.iter().map(|&[x, y]| gpui::point(gpui::px(x), gpui::px(y))).collect();
+                        path.add_polygon(&points, true);
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, shape.color);
+                            self.painted += 1;
+                        }
+                    }
                 }
                 Err(error) => {
-                    let error = format!("{error:#}");
                     if slot.error.as_ref() != Some(&error) {
                         tracing::warn!(mod_name = %slot.name, "effect.js: {error}");
                     }
-                    slot.answer = None;
                     slot.error = Some(error);
                 }
             }
         }
+        animating
+    }
+
+    /// How many shapes the last frame painted.
+    #[cfg(test)]
+    pub fn painted(&self) -> usize {
+        self.painted
     }
 
     /// `(mod, error)` for each effect that failed to load or to answer.
@@ -155,6 +180,91 @@ impl Slot {
         self.answer = None;
         self.error = Some(error);
     }
+}
+
+/// Most shapes one effect may draw in a frame, and most corners per shape:
+/// generous for trails, rings and flashes, and a bound on per-frame work.
+/// Assumed budgets, not measured limits.
+pub(super) const MAX_SHAPES: usize = 64;
+pub(super) const MAX_POINTS: usize = 256;
+
+/// What an effect asked for this frame.
+#[derive(Debug, Default)]
+pub(super) struct Output {
+    pub shapes: Vec<Shape>,
+    /// Ask again next frame; otherwise the window rests until something changes.
+    pub animating: bool,
+}
+
+/// A filled polygon in window pixels.
+#[derive(Clone, Debug)]
+pub(super) struct Shape {
+    pub points: Vec<[f32; 2]>,
+    pub color: gpui::Hsla,
+}
+
+/// Reads `frame`'s answer: `{ shapes?: [{ polygon: [[x, y], …], color: "#rrggbb[aa]" }], animating?: boolean }`.
+/// `null` draws nothing. The error says what is wrong, for the mod's author.
+pub(super) fn parse_output(answer: &Value) -> Result<Output, String> {
+    if answer.is_null() {
+        return Ok(Output::default());
+    }
+    let Some(object) = answer.as_object() else {
+        return Err(format!("frame must answer an object (or nothing), not {answer}"));
+    };
+    let animating = match object.get("animating") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(moving)) => *moving,
+        Some(other) => return Err(format!("animating must be true or false, not {other}")),
+    };
+    let shapes = match object.get("shapes") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(shapes)) => shapes.as_slice(),
+        Some(other) => return Err(format!("shapes must be a list, not {other}")),
+    };
+    if shapes.len() > MAX_SHAPES {
+        return Err(format!("{} shapes in one frame; at most {MAX_SHAPES}", shapes.len()));
+    }
+    let shapes = shapes.iter().enumerate().map(|(i, shape)| parse_shape(shape).map_err(|e| format!("shapes[{i}]: {e}"))).collect::<Result<_, _>>()?;
+    Ok(Output { shapes, animating })
+}
+
+fn parse_shape(shape: &Value) -> Result<Shape, String> {
+    let Some(polygon) = shape.get("polygon").and_then(Value::as_array) else {
+        return Err("needs a polygon: a list of [x, y] points".into());
+    };
+    if polygon.len() < 3 {
+        return Err(format!("a polygon needs at least 3 points, not {}", polygon.len()));
+    }
+    if polygon.len() > MAX_POINTS {
+        return Err(format!("{} points in one polygon; at most {MAX_POINTS}", polygon.len()));
+    }
+    let points = polygon.iter().map(|point| {
+        let coordinate = |i: usize| point.get(i).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v as f32);
+        match (point.as_array().map(Vec::len), coordinate(0), coordinate(1)) {
+            (Some(2), Some(x), Some(y)) => Ok([x, y]),
+            _ => Err(format!("each point must be [x, y] with finite numbers, not {point}")),
+        }
+    }).collect::<Result<_, _>>()?;
+    let color = shape.get("color").and_then(Value::as_str).and_then(parse_color)
+        .ok_or_else(|| format!("needs a color \"#rgb\", \"#rrggbb\" or \"#rrggbbaa\", not {}", shape.get("color").unwrap_or(&Value::Null)))?;
+    Ok(Shape { points, color })
+}
+
+/// `#rgb`, `#rrggbb` or `#rrggbbaa`.
+pub(super) fn parse_color(text: &str) -> Option<gpui::Hsla> {
+    let hex = text.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let long = match hex.len() {
+        3 => hex.chars().flat_map(|c| [c, c]).chain("ff".chars()).collect(),
+        6 => format!("{hex}ff"),
+        8 => hex.to_owned(),
+        _ => return None,
+    };
+    let value = u32::from_str_radix(&long, 16).ok()?;
+    Some(gpui::rgba(value).into())
 }
 
 /// One painted cursor as an effect mod receives it: window pixels, a shape
@@ -215,6 +325,69 @@ mod tests {
 
     fn wanted(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn an_answer_gives_filled_polygons_in_colors_and_whether_it_moves() {
+        let output = super::parse_output(&serde_json::json!({
+            "shapes": [
+                { "polygon": [[0, 0], [10, 0], [10, 5]], "color": "#ff0000" },
+                { "polygon": [[1.5, 2], [3, 4], [5, 6], [7, 8]], "color": "#00ff0080" },
+            ],
+            "animating": true,
+        }))
+        .expect("valid");
+
+        assert!(output.animating);
+        assert_eq!(output.shapes.len(), 2);
+        assert_eq!(output.shapes[0].points, [[0., 0.], [10., 0.], [10., 5.]]);
+        assert_eq!(output.shapes[0].color, gpui::Hsla::from(gpui::rgb(0xff0000)));
+        assert_eq!(super::color_hex(output.shapes[1].color), "#00ff0080");
+    }
+
+    #[test]
+    fn nothing_or_an_empty_answer_draws_nothing_and_rests() {
+        for answer in [serde_json::json!(null), serde_json::json!({})] {
+            let output = super::parse_output(&answer).expect("valid");
+            assert!(output.shapes.is_empty() && !output.animating, "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_answer_says_what_is_wrong() {
+        let cases = [
+            (serde_json::json!(3), "an object"),
+            (serde_json::json!({ "shapes": 1 }), "shapes"),
+            (serde_json::json!({ "animating": "yes" }), "animating"),
+            (serde_json::json!({ "shapes": [{ "polygon": [[0, 0], [1, 1]], "color": "#fff" }] }), "at least 3"),
+            (serde_json::json!({ "shapes": [{ "polygon": [[0, 0], [1, "x"], [2, 2]], "color": "#fff" }] }), "point"),
+            (serde_json::json!({ "shapes": [{ "polygon": [[0, 0], [1, 1], [2, 2]], "color": "red" }] }), "color"),
+            (serde_json::json!({ "shapes": [{ "polygon": [[0, 0], [1, 1], [2, 2]] }] }), "color"),
+        ];
+        for (answer, mentions) in cases {
+            let error = super::parse_output(&answer).expect_err(&answer.to_string());
+            assert!(error.contains(mentions), "{answer}: {error}");
+        }
+    }
+
+    #[test]
+    fn short_and_long_hex_colors_are_read() {
+        let read = |text: &str| super::parse_color(text).map(super::color_hex);
+        assert_eq!(read("#f80"), Some("#ff8800ff".into()));
+        assert_eq!(read("#ff8800"), Some("#ff8800ff".into()));
+        assert_eq!(read("#ff880040"), Some("#ff880040".into()));
+        assert_eq!(read("ff8800"), None);
+        assert_eq!(read("#ff88"), None);
+    }
+
+    #[test]
+    fn an_answer_too_large_to_draw_each_frame_is_refused() {
+        let point = serde_json::json!([0, 0]);
+        let many_points = serde_json::json!({ "shapes": [{ "polygon": vec![point; super::MAX_POINTS + 1], "color": "#fff" }] });
+        assert!(super::parse_output(&many_points).unwrap_err().contains("points"));
+        let shape = serde_json::json!({ "polygon": [[0, 0], [1, 0], [1, 1]], "color": "#fff" });
+        let many_shapes = serde_json::json!({ "shapes": vec![shape; super::MAX_SHAPES + 1] });
+        assert!(super::parse_output(&many_shapes).unwrap_err().contains("shapes"));
     }
 
     #[test]

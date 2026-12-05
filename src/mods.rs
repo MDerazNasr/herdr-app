@@ -1369,7 +1369,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         commands.retain(|(_, _, tx)| !tx.is_closed());
         commands.push((copy, inst.name.clone(), cmd_tx));
     });
+    // Effect mods' frame() draws; it can't act on the app (see effects.rs).
     let module = HostModule::new("herdr")
+        .refused_while_painting()
         .async_function("exec", |a| {
             let command = a.string(0)?.to_owned();
             if checking() { tracing::warn!("check: mod exec'd `{command}`; the child runs for real"); }

@@ -423,6 +423,8 @@ pub struct HostModule {
     /// The module's TypeScript face, if the host wrote one. See
     /// [`HostModule::declarations`].
     declarations: Option<String>,
+    // HERDR: an app module whose calls act on the app refuses them from paint.
+    refused_while_painting: bool,
 }
 
 impl HostModule {
@@ -440,7 +442,27 @@ impl HostModule {
             components: BTreeMap::new(),
             cancellation_values: BTreeMap::new(),
             declarations: None,
+            refused_while_painting: false,
         }
+    }
+
+    // HERDR: see `refused_while_painting`.
+    /// Refuses every call made while a frame paints (from a
+    /// [`PaintFunction`](crate::PaintFunction)), so drawing cannot act on the
+    /// host. Calls from anywhere else are unaffected.
+    pub fn refused_while_painting(mut self) -> Self {
+        self.refused_while_painting = true;
+        self
+    }
+
+    fn refuse_while_painting(&self, function: &str) -> Result<(), HostError> {
+        if self.refused_while_painting && crate::engine::painting() {
+            return Err(HostError::new(format!(
+                "`{function}` from `{}` can't be called while a frame paints",
+                self.name
+            )));
+        }
+        Ok(())
     }
 
     /// Exports one Rust-built element constructor from this module.
@@ -747,6 +769,7 @@ impl HostModule {
         let Some(body) = self.functions.get(function) else {
             return Err(self.no_such_function(function));
         };
+        self.refuse_while_painting(function)?;
         body(arguments)
     }
 
@@ -763,6 +786,7 @@ impl HostModule {
         let Some(body) = self.async_functions.get(function) else {
             return Err(self.no_such_function(function));
         };
+        self.refuse_while_painting(function)?;
         body(arguments)
     }
 

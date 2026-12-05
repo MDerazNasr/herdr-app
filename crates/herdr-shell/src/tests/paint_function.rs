@@ -206,6 +206,42 @@ fn each_call_is_counted_as_frame_script_time(cx: &mut TestAppContext) {
     );
 }
 
+/// A host module can refuse calls made while a frame paints, so drawing can't
+/// act on the app; the same function still works outside painting.
+#[gpui::test]
+fn a_module_refused_while_painting_does_nothing_from_a_paint_call(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let pokes: Rc<std::cell::Cell<u32>> = Rc::default();
+    let counted = pokes.clone();
+    crate::export_module(
+        HostModule::new("paint_probe_effectful")
+            .function("poke", move |_| {
+                counted.set(counted.get() + 1);
+                Ok(HostValue::Null)
+            })
+            .refused_while_painting(),
+    )
+    .expect("register probe");
+    let (dir, mut context) = setup(
+        cx,
+        "import { poke } from 'paint_probe_effectful';\n\
+         poke();\n\
+         export function frame() { try { poke(); return 'ran'; } catch (error) { return String(error.message ?? error); } }",
+    );
+    let frame = load(&mut context, &dir).expect("load");
+    assert_eq!(pokes.get(), 1, "the module's top level may call it");
+
+    let answer = call(&mut context, &frame, json!(null)).expect("call");
+
+    let answer = answer.as_str().expect("a message").to_owned();
+    assert!(
+        answer.contains("while a frame paints"),
+        "the paint call reached the host: {answer}"
+    );
+    assert_eq!(pokes.get(), 1, "the refused call did nothing");
+    crate::clear_exported_modules();
+}
+
 /// Preparing fetches dependencies, so it runs on a background thread.
 #[test]
 fn a_prepared_module_can_be_made_on_another_thread() {

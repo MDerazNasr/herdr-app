@@ -153,6 +153,7 @@ impl PaintFunction {
             ));
         }
         let _running = Running(&self.running);
+        let _painting = Painting::enter();
         let argument = serde_json::to_string(argument)?;
         let (_scope, _) = scope::enter_with_application(
             &self.runtime,
@@ -185,6 +186,32 @@ impl PaintFunction {
     /// The runtime the module lives in.
     pub fn runtime(&self) -> &Rc<ShellRuntime> {
         &self.runtime
+    }
+}
+
+thread_local! {
+    static PAINTING: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether a paint function is running on this thread: host modules that
+/// act on the app refuse calls then (see `HostModule::refused_while_painting`).
+pub(crate) fn painting() -> bool {
+    PAINTING.with(|depth| depth.get() > 0)
+}
+
+/// Marks a paint call for as long as it lasts.
+struct Painting;
+
+impl Painting {
+    fn enter() -> Self {
+        PAINTING.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for Painting {
+    fn drop(&mut self) {
+        PAINTING.with(|depth| depth.set(depth.get() - 1));
     }
 }
 
