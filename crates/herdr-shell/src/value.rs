@@ -110,6 +110,11 @@ impl Bridged {
     }
 }
 
+/// A `#rgb`, `#rrggbb` or `#rrggbbaa` literal: the colors mods write.
+pub fn color_literal(text: &str) -> Option<Hsla> {
+    parse_hex(text.strip_prefix('#')?)
+}
+
 fn parse_hex(hex: &str) -> Option<Hsla> {
     let expand = |c: char| {
         let d = c.to_digit(16)?;
@@ -154,6 +159,14 @@ mod tests {
         assert!(parse_hex("ff000080").is_some());
         assert!(parse_hex("ff00").is_none());
         assert!(parse_hex("zzzzzz").is_none());
+    }
+
+    #[test]
+    fn color_literals_start_with_a_hash() {
+        assert_eq!(color_literal("#f80"), parse_hex("ff8800"));
+        assert_eq!(color_literal("#ff880040"), parse_hex("ff880040"));
+        assert_eq!(color_literal("ff8800"), None);
+        assert_eq!(color_literal("#ff88"), None);
     }
 
     #[test]

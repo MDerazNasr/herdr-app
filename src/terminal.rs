@@ -181,6 +181,8 @@ struct Grid {
     /// The cursor's cell in window coordinates, from the last paint: where the
     /// input method puts its candidate window.
     cursor_at: Option<Bounds<Pixels>>,
+    /// The cursor as the last paint drew it, for window-level effects.
+    painted_cursor: Option<CursorReport>,
     /// The scroll thumb's grabbable lane from the last paint, in window
     /// coordinates (wider than the few px drawn).
     thumb: Option<Bounds<Pixels>>,
@@ -250,6 +252,22 @@ pub struct TerminalView {
 thread_local! {
     /// Terminals with output waiting for the next tick of the output clock.
     static OUTPUT_CLOCK: RefCell<Vec<WeakEntity<TerminalView>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A terminal's cursor as it was last painted, in window coordinates: what a
+/// window-level effect such as the cursor trail draws from. A cached view
+/// keeps it until its next paint, which is also when it can change.
+#[derive(Clone, Copy, PartialEq)]
+pub struct CursorReport {
+    /// The cursor's cell (both cells of a wide character).
+    pub cell: Bounds<Pixels>,
+    pub shape: CursorShape,
+    pub color: Hsla,
+    /// The terminal had the keyboard (or its find field did).
+    pub focused: bool,
+    /// Where the grid starts and one cell's size: changes when the pane is
+    /// resized, zoomed or laid out again.
+    pub grid: (Point<Pixels>, Size<Pixels>),
 }
 
 /// The window's frame number, counted where the window renders.
@@ -433,6 +451,7 @@ impl TerminalView {
                 link_spans: Vec::new(),
                 marked: None,
                 cursor_at: None,
+                painted_cursor: None,
                 thumb: None,
                 track: None,
                 painted: Vec::new(),
@@ -804,6 +823,13 @@ impl TerminalView {
 
     pub(crate) fn program_background(&self) -> Option<Rgb> {
         self.grid.borrow().padding.as_ref().and_then(|padding| padding.background)
+    }
+
+    /// The cursor as this terminal last painted it; None when it drew none.
+    // Read by the window in a later commit of this branch.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn painted_cursor(&self) -> Option<CursorReport> {
+        self.grid.borrow().painted_cursor
     }
 
     /// The window puts this terminal on screen in the frame it's building.
@@ -2721,6 +2747,8 @@ const BAND_CELLS: usize = 4;
 
 #[cfg(test)]
 mod padding_tests;
+#[cfg(test)]
+mod cursor_report_tests;
 
 fn padding_background(frame: &vt::Frame, previous: Option<Option<Rgb>>) -> Option<Option<Rgb>> {
     let (top, rest) = frame.rows.split_first()?;
@@ -3098,6 +3126,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
 
     paint_images(ImageLayer::AboveText, window);
 
+    let mut painted_cursor = None;
     if let Some(cur) = frame.cursor {
         let (x, y) = (cur.x as usize, cur.y as usize);
         // The cursor stays on its logical cell, wherever that shows.
@@ -3110,6 +3139,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         let w = cell.width * if wide { 2.0 } else { 1.0 };
         let color = hsla(cur.color);
         let p = at(x, y);
+        painted_cursor = Some(CursorReport { cell: Bounds::new(p, size(w, cell.height)), shape: cur.shape, color, focused, grid: (origin, cell) });
         match (focused, cur.shape) {
             (true, CursorShape::Block) => {
                 window.paint_quad(fill(snap_box(Bounds::new(p, size(w, cell.height))), color));
@@ -3157,6 +3187,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     {
         let mut g = grid.borrow_mut();
         g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(visual_column(x, y), y as usize), cell));
+        g.painted_cursor = painted_cursor;
         // As in Herdr, hide on the alternate screen and below five columns.
         g.thumb = None;
         g.track = None;

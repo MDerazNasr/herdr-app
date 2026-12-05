@@ -340,6 +340,8 @@ Properties any node can have:
 - Root only: `"link_handlers": ["my-browser", "my-viewer"]` chooses which mods
   handle Ctrl-clicks (Cmd-clicks on macOS) in terminals, in order. Clone a
   shipped layout before adding link handlers.
+- Root only: `"effects": ["cursor-trail"]` chooses mods that draw over the
+  panes, in order (see Effects under Mods). Clone a shipped layout first.
 - Root only: `"toast": "my-toast"` chooses the mod that shows notifications
   (Herdr's own and every `notify()`), in place of the shipped `toast`; an
   unknown mod logs a warning and falls back to `toast`. It gets the same
@@ -1116,6 +1118,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 ~/.config/herdr-app/mods/<name>/
   main.js       the mod's view, if it has one
   link.js       the terminal link handler, if it has one
+  effect.js     what it draws over the panes, if the layout lists it in "effects"
   mod.json      where it first appears: { "place": "right" | "left" | "top" | "bottom" | "none", "size": 320 }
   *.js, *.svg   more modules ("./ui.js"), its own icons
 ```
@@ -1207,6 +1210,42 @@ from a remote terminal has no opener target. A handler has 30 seconds to
 answer. A load or handler error stops the click, shows a toast and appears in
 `herdr-app status`.
 
+### Effects: `effect.js`
+
+An effect draws over the panes: a cursor trail, a ring around the focused
+pane, a flash. List the mod in the layout's root `"effects"`, then export
+`frame(input)` from `effect.js`. Herdr calls it while the window paints, after
+the terminals, so `input` holds this frame's positions in window pixels:
+`now` (ms), `viewport`, `cursors` (each painted terminal's cursor: `x`, `y`,
+`width`, `height`, `shape`, `color`, `focused`, `grid`) and `panes` (their
+bounds). Types: `EffectFrame` and `EffectOutput` in `herdr.d.ts`.
+
+```js
+// effect.js: a ring around the focused pane
+export function frame({ panes }) {
+  const p = panes.find((pane) => pane.focused);
+  if (!p) return null;
+  const box = (x, y, w, h) => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+  const edges = [box(p.x, p.y, p.width, 2), box(p.x, p.y + p.height - 2, p.width, 2),
+    box(p.x, p.y, 2, p.height), box(p.x + p.width - 2, p.y, 2, p.height)];
+  return { shapes: edges.map((polygon) => ({ polygon, color: "#7aa2f7cc" })) };
+}
+```
+
+- Answer `{ shapes, animating }`: filled polygons (at least 3 points, at most
+  256) with `"#rgb"`, `"#rrggbb"` or `"#rrggbbaa"` colors, at most 64 shapes.
+  `null` draws nothing. Later effects in the list draw on top.
+- `animating: true` asks for the next frame. Otherwise `frame` is asked again
+  only when its input changes; meanwhile its last shapes stay drawn. Keep
+  what you need between frames in module variables.
+- `frame` must answer at once: no promises. It can't call `"herdr"`
+  functions (`run`, `notify`, `exec`…); they throw while a frame paints.
+  Its module's top level can.
+- The layer takes no clicks. Popups and dialogs draw above it. Nothing runs
+  while the system asks to reduce motion.
+- A throw, a wrong answer or a call over 4 ms shows in `herdr-app status`.
+  Editing `effect.js` reloads it.
+
 ### Check before you finish
 
 ```sh
@@ -1215,8 +1254,9 @@ herdr-app check ~/.config/herdr-app/mods/<name>
 
 Loads and renders the mod's view if it has one. It validates link rules.
 For mods with link rules and standalone link mods, it verifies that `link.js`
-exports `handleLink` without running the module or its imports. It exits
-nonzero with the exact error. Run it after every change.
+exports `handleLink` without running the module or its imports. For a mod
+with `effect.js` it verifies that `effect.js` exports `frame` the same way. It
+exits nonzero with the exact error. Run it after every change.
 
 `init()` runs for real during a check. Import `checking` from `"herdr"` and
 use `if (checking()) return;` before starting helpers or writing files.

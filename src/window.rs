@@ -6,6 +6,8 @@
 
 use crate::hc::Core;
 mod corners;
+mod effect_layer;
+mod effects;
 mod floats;
 mod movable;
 mod pane_drag;
@@ -483,6 +485,8 @@ pub struct AppWindow {
     toast_scroll: ScrollHandle,
     folders: BTreeMap<String, Found>,
     link_handlers: Rc<RefCell<crate::links::Handlers>>,
+    /// The layout's effect mods, asked what to draw while the window paints.
+    effects: Rc<RefCell<effects::Effects>>,
     failed_link_enrollments: HashSet<String>,
     link_errors: BTreeMap<String, String>,
     link_tasks: HashMap<String, Task<()>>,
@@ -620,6 +624,7 @@ impl AppWindow {
             toast_scroll: ScrollHandle::new(),
             folders: mods::scan(&BTreeMap::new()),
             link_handlers: Rc::default(),
+            effects: Rc::default(),
             failed_link_enrollments: HashSet::new(),
             link_errors: BTreeMap::new(),
             link_tasks: HashMap::new(),
@@ -1718,6 +1723,73 @@ impl AppWindow {
         }
     }
 
+    /// Loads the layout's effect mods that are new or changed, off the frame
+    /// path: Git dependencies are fetched on the background executor.
+    fn refresh_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = &self.folders;
+        let loads = self.effects.borrow_mut().plan(&self.chrome.effects, |name| {
+            folders.get(name).map(|f| effects::Folder { dir: f.dir.clone(), stamp: f.stamp, has_effect: f.has_effect })
+        });
+        for effects::Load { name, dir, load } in loads {
+            let prepare = cx.background_executor().spawn(async move { herdr_shell::prepare_paint_module(&dir, "effect.js") });
+            cx.spawn_in(window, async move |this, cx| {
+                let prepared = prepare.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let loaded = prepared.and_then(|module| {
+                        ShellRuntime::load_paint_function(module, "frame", mods::effect_policy(&name), window, cx)
+                    });
+                    this.effects.borrow_mut().finish(&name, load, loaded);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The layer effect mods draw in, between the panes and the overlays; none
+    /// when the layout lists no effects.
+    fn effect_layer(&self) -> Option<AnyElement> {
+        if self.effects.borrow().is_empty() {
+            return None;
+        }
+        let effects = self.effects.clone();
+        let bounds = self.bounds.clone();
+        let mut terms: Vec<(String, Entity<TerminalView>)> = self.terms.iter()
+            .map(|(slot, t)| (slot.strip_suffix(SWAP).unwrap_or(slot).to_owned(), t.view.clone()))
+            .collect();
+        terms.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(effect_layer::effect_layer(move |window, cx| {
+            // Read in paint, after the panes painted: this frame's positions.
+            let mut cursors = Vec::new();
+            let mut panes = Vec::new();
+            for (pane, view) in &terms {
+                let term = view.read(cx);
+                if !term.on_screen_this_frame() {
+                    continue;
+                }
+                if let Some(report) = term.painted_cursor() {
+                    cursors.push(effects::cursor_input(pane, &report));
+                }
+                if let Some(b) = bounds.borrow().get(pane) {
+                    panes.push(serde_json::json!({
+                        "pane": pane, "focused": term.owns_keyboard_focus(window, cx),
+                        "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
+                        "width": f32::from(b.size.width), "height": f32::from(b.size.height),
+                    }));
+                }
+            }
+            let size = window.viewport_size();
+            let mut effects = effects.borrow_mut();
+            let input = serde_json::json!({
+                "now": effects.millis_since_first_frame(cx.background_executor().now()),
+                "viewport": { "width": f32::from(size.width), "height": f32::from(size.height), "scale": window.scale_factor(), "zoom": settings::zoom() },
+                "cursors": cursors,
+                "panes": panes,
+            });
+            effects.paint(&input, window, cx)
+        }))
+    }
+
     fn refresh_link_handlers(&self) {
         *self.link_handlers.borrow_mut() = self.chrome.link_handlers.iter().filter_map(|id| {
             let rules = &self.folders.get(id)?.link_rules;
@@ -1740,6 +1812,7 @@ impl AppWindow {
             self.refresh_snapshot_mods(cx);
         }
         self.refresh_link_handlers();
+        self.refresh_effects(window, cx);
         self.model.order_spaces();
         let (model, live) = (&self.model, &self.live);
         self.swapped.retain(|p, a| model.address_of(p).is_some() && live.contains_key(a));
@@ -4471,6 +4544,7 @@ impl AppWindow {
                 .chain(self.copies.values().filter_map(|c| Some(format!("mod {}: {}", c.inst.name, c.error.as_ref()?))))
                 .chain(self.folders.iter().filter_map(|(id, f)| Some(format!("mod {id}: {}", f.manifest_error.as_ref()?))))
                 .chain(self.link_errors.iter().map(|(id, err)| format!("mod {id}: link.js: {err}")))
+                .chain(self.effects.borrow().errors().map(|(id, err)| format!("mod {id}: effect.js: {err}")))
                 .chain(self.documents.iter().filter_map(|(m, s)| s.error.as_ref().map(|e| format!("layout {}: {e}", if m.is_empty() { "local" } else { m }))))
                 .collect();
             return json!({
@@ -4790,6 +4864,7 @@ impl AppWindow {
             self.sync(window, cx);
         } else {
             self.refresh_link_handlers();
+            self.refresh_effects(window, cx);
             if !edited.is_empty() {
                 cx.notify();
             }
@@ -5960,6 +6035,7 @@ fn dock(root: &mut Node, block: Node, place: &str, wrapper_id: String) {
     let toast = old.toast.take();
     let terminal_menu = old.terminal_menu.take();
     let link_handlers = std::mem::take(&mut old.link_handlers);
+    let effects = std::mem::take(&mut old.effects);
     let options = old.options.take();
     let children = if first { vec![block, old] } else { vec![old, block] };
     let mut wrapper = Node::container(wrapper_id, axis, children);
@@ -5967,6 +6043,7 @@ fn dock(root: &mut Node, block: Node, place: &str, wrapper_id: String) {
     wrapper.toast = toast;
     wrapper.terminal_menu = terminal_menu;
     wrapper.link_handlers = link_handlers;
+    wrapper.effects = effects;
     wrapper.divider = Some(Divider { width: 1.0, color: "border".into(), hover: None, active: None });
     *root = wrapper;
 }
@@ -6274,6 +6351,7 @@ impl Render for AppWindow {
                 this.finish_divider_drag(window, cx);
             }))
             .child(tree)
+            .children(self.effect_layer())
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
@@ -6943,6 +7021,28 @@ mod tests {
         root.terminal_menu = Some("personal-menu".into());
         let restored: super::Node = serde_json::from_value(serde_json::to_value(&root).unwrap()).unwrap();
         assert_eq!(restored.terminal_menu.as_deref(), Some("personal-menu"));
+    }
+
+    #[test]
+    fn effects_is_a_root_layout_list_that_roundtrips() {
+        let mut root = super::default_layout("main");
+        assert!(root.effects.is_empty());
+        assert!(serde_json::to_value(&root).unwrap().get("effects").is_none());
+        root.effects = vec!["glow".into(), "cursor-trail".into()];
+        let restored: super::Node = serde_json::from_value(serde_json::to_value(&root).unwrap()).unwrap();
+        assert_eq!(restored.effects, ["glow", "cursor-trail"]);
+    }
+
+    #[test]
+    fn docking_a_block_keeps_the_effects_list() {
+        use super::{Content, Node};
+        let mut root: Node = serde_json::from_value(serde_json::json!({
+            "id": "root", "type": "column", "effects": ["glow"], "children": []
+        })).unwrap();
+        let block = Node::block("b1", Content::Mod { name: "side".into(), props: serde_json::Value::Null });
+        super::dock(&mut root, block, "right", "r1".into());
+        assert_eq!(root.id, "r1", "docking along the other axis wraps the root");
+        assert_eq!(root.effects, ["glow"]);
     }
 
     /// Runs `window::tests::<name>` alone in a test process of its own, on a
@@ -9484,6 +9584,351 @@ export default class Fixture extends View {
         });
         let scroll_y = view.update(cx, |this, _| this.toast_scroll.offset().y);
         assert_eq!(scroll_y, gpui::px(-120.0), "the visible card scrolls the stack over the dialog");
+    }
+
+    #[test]
+    fn effect_mods_load_from_the_layout_reload_on_edit_and_unload() {
+        in_own_process("effect_mod_lifecycle");
+    }
+
+    #[gpui::test]
+    fn effect_mod_lifecycle(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_mod_lifecycle") {
+            return;
+        }
+        let layout = json!({ "id": "root", "type": "row", "effects": ["glow"], "children": [] });
+        let (view, cx) = open_window(cx, "glow", "", layout.clone());
+        let folder = crate::mods::app_dir().join("mods/glow");
+        effect_write(&folder, "let n = 0; export function frame() { n += 1; return { version: 1, n, animating: true }; }");
+        effect_rescan(&view, cx);
+        let first = effect_answers(&view, cx);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!((first[0].0.as_str(), first[0].1["version"].clone()), ("glow", json!(1)));
+        assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0, "animating asks for a frame");
+        cx.run_until_parked();
+        let again = effect_answers(&view, cx);
+        assert!(again[0].1["n"].as_u64() > first[0].1["n"].as_u64(), "asked again on the next frame, with its state kept");
+
+        effect_write(&folder, "export function frame() { return { version: 2 }; }");
+        effect_rescan(&view, cx);
+        assert_eq!(effect_answers(&view, cx), [("glow".to_owned(), json!({ "version": 2 }))], "an edit reloads it");
+
+        // It draws; then an edit that doesn't load stops its drawing, not just its updates.
+        effect_write(&folder, "export function frame() { return { shapes: [{ polygon: [[0, 0], [9, 0], [9, 9]], color: '#ff0000' }] }; }");
+        effect_rescan(&view, cx);
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 1);
+        effect_write(&folder, "export function frame( {");
+        effect_rescan(&view, cx);
+        effect_draw(cx);
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 0, "a mod that failed to reload still drew its old shapes");
+
+        let mut without = layout;
+        without.as_object_mut().unwrap().remove("effects");
+        std::fs::write(super::layout_path("test"), without.to_string()).unwrap();
+        view.update_in(cx, |this, window, cx| this.check_layout_file(window, cx));
+        cx.run_until_parked();
+        effect_draw(cx);
+        assert!(effect_answers(&view, cx).is_empty(), "taken out of the layout, it is unloaded");
+        assert!(view.update(cx, |this, _| this.effects.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_broken_or_missing_effect_mod_is_reported_and_the_others_still_run() {
+        in_own_process("effect_mod_errors");
+    }
+
+    #[gpui::test]
+    fn effect_mod_errors(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_mod_errors") {
+            return;
+        }
+        let layout = json!({ "id": "root", "type": "row", "effects": ["broken", "nowhere", "glow", "throws"], "children": [] });
+        let (view, cx) = open_window(cx, "glow", "", layout);
+        let mods = crate::mods::app_dir().join("mods");
+        effect_write(&mods.join("glow"), "export function frame() { return { ok: true }; }");
+        effect_write(&mods.join("broken"), "export function frame( {");
+        effect_write(&mods.join("throws"), "export function frame() { throw new Error('bad frame'); }");
+        effect_rescan(&view, cx);
+
+        assert_eq!(effect_answers(&view, cx).into_iter().filter(|(_, a)| a["ok"] == json!(true)).count(), 1);
+        let status = view.update_in(cx, |this, window, cx| this.control(json!({ "status": {} }), window, cx));
+        let errors: Vec<String> = serde_json::from_value(status["errors"].clone()).unwrap();
+        let about = |name: &str| errors.iter().find(|e| e.starts_with(&format!("mod {name}: effect.js: "))).cloned();
+        assert!(about("broken").is_some_and(|e| e.contains("effect.js?v=")), "a syntax error names where it is: {errors:?}");
+        assert!(about("nowhere").is_some_and(|e| e.contains("no mod folder")), "{errors:?}");
+        assert!(about("throws").is_some_and(|e| e.contains("bad frame")), "{errors:?}");
+        assert!(about("glow").is_none(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_layout_without_effects_has_no_effect_layer() {
+        in_own_process("effect_mod_absent");
+    }
+
+    #[gpui::test]
+    fn effect_mod_absent(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_mod_absent") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "glow", "", json!({ "id": "root", "type": "row", "children": [] }));
+        effect_write(&crate::mods::app_dir().join("mods/glow"), "export function frame() { return 1; }");
+        effect_rescan(&view, cx);
+        assert!(view.update(cx, |this, _| this.effects.borrow().is_empty()), "an effect.js alone doesn't run: the layout lists effects");
+        assert!(view.update(cx, |this, _| this.effect_layer().is_none()));
+    }
+
+    #[test]
+    fn effect_mods_get_what_this_frame_painted() {
+        in_own_process("effect_input_same_frame");
+    }
+
+    #[gpui::test]
+    fn effect_input_same_frame(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_input_same_frame") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "echo", "", json!({
+            "id": "main", "type": "block", "content": { "tab": "active" }, "effects": ["echo"]
+        }));
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.update(cx, |this, cx| {
+                this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+                assert!(this.model.split("pa", crate::layout::Axis::Row, "pb", "t2"));
+                this.model.add_tab("s1", crate::model::Tab::new("b", "b", "pc", "t3"));
+                this.model.select_tab("a");
+                assert!(this.model.focus_pane("pa"));
+                this.sync(window, cx);
+            });
+        });
+        effect_write(&crate::mods::app_dir().join("mods/echo"), "export function frame(input) { return input; }");
+        effect_rescan(&view, cx);
+        effect_draw(cx);
+
+        let input = effect_numbers(&effect_answers(&view, cx).pop().expect("the mod answered").1);
+        let painted = |cx: &mut gpui::VisualTestContext, pane: &str| -> serde_json::Value {
+            view.read_with(cx, |this, cx| {
+                let report = this.terms[pane].view.read(cx).painted_cursor().expect("painted");
+                effect_numbers(&super::effects::cursor_input(pane, &report))
+            })
+        };
+        assert_eq!(input["cursors"], json!([painted(cx, "pa"), painted(cx, "pb")]), "this frame's cursors, in pane order");
+        assert_eq!(input["cursors"][0]["focused"], json!(true));
+        assert_eq!(input["cursors"][1]["focused"], json!(false));
+
+        let pane = |cx: &mut gpui::VisualTestContext, id: &str, focused: bool| -> serde_json::Value {
+            view.read_with(cx, |this, _| {
+                let b = this.bounds.borrow()[id];
+                effect_numbers(&json!({ "pane": id, "focused": focused,
+                    "x": f32::from(b.origin.x), "y": f32::from(b.origin.y), "width": f32::from(b.size.width), "height": f32::from(b.size.height) }))
+            })
+        };
+        assert_eq!(input["panes"], json!([pane(cx, "pa", true), pane(cx, "pb", false)]));
+        let (size, scale) = cx.update(|window, _| (window.viewport_size(), window.scale_factor()));
+        assert_eq!(input["viewport"], effect_numbers(&json!({ "width": f32::from(size.width), "height": f32::from(size.height), "scale": scale, "zoom": crate::settings::zoom() })));
+        let first_now = input["now"].as_f64().expect("now");
+
+        // Focus moves right: the very next frame says so.
+        cx.executor().advance_clock(std::time::Duration::from_millis(250));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.focus_pane("pb"));
+            this.sync(window, cx);
+        }));
+        // One frame only: a later frame would hide a mod that sees the last one.
+        cx.run_until_parked();
+        let input = effect_answers(&view, cx).pop().unwrap().1;
+        assert_eq!((input["cursors"][0]["focused"].clone(), input["cursors"][1]["focused"].clone()), (json!(false), json!(true)));
+        assert_eq!((input["panes"][0]["focused"].clone(), input["panes"][1]["focused"].clone()), (json!(false), json!(true)));
+        assert_eq!(input["now"].as_f64().unwrap() - first_now, 250.0, "now is the frame's clock, in ms");
+
+        // Another tab: only its terminal is on screen.
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.select_tab("b"));
+            this.sync(window, cx);
+        }));
+        effect_draw(cx);
+        let input = effect_answers(&view, cx).pop().unwrap().1;
+        let shown: Vec<_> = input["cursors"].as_array().unwrap().iter().map(|c| c["pane"].clone()).collect();
+        assert_eq!(shown, [json!("pc")]);
+        assert_eq!(input["panes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn effect_mods_draw_shapes_and_animate_only_while_they_ask() {
+        in_own_process("effect_output_draws");
+    }
+
+    #[gpui::test]
+    fn effect_output_draws(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_output_draws") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "glow", "", json!({ "id": "root", "type": "row", "effects": ["glow", "bad", "acts"], "children": [] }));
+        let mods = crate::mods::app_dir().join("mods");
+        effect_write(&mods.join("glow"), "let n = 0;\n\
+            export function frame() { n += 1; return { n, animating: n < 12, shapes: [\n\
+              { polygon: [[10, 10], [60, 10], [60, 40]], color: '#ff0000' },\n\
+              { polygon: [[0, 0], [5, 0], [5, 5], [0, 5]], color: '#00ff0080' }] }; }");
+        effect_write(&mods.join("bad"), "export function frame() { return { shapes: 5 }; }");
+        effect_write(&mods.join("acts"), "import { setBadge } from 'herdr';\n\
+            export function frame() { let refused = ''; try { setBadge('1'); } catch (e) { refused = String(e.message ?? e); } return { refused }; }");
+        effect_rescan(&view, cx);
+
+        let calls = |cx: &mut gpui::VisualTestContext| effect_answers(&view, cx).iter().find(|(n, _)| n == "glow").map(|(_, a)| a["n"].as_u64().unwrap());
+        assert!(calls(cx) < Some(12), "the setup drew fewer frames than the effect animates: {:?}", calls(cx));
+
+        // It keeps asking for frames until it says it has settled, then rests.
+        let mut frames = 0;
+        while cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            cx.run_until_parked();
+            frames += 1;
+            assert!(frames < 20, "never settled");
+        }
+        assert!(frames > 0, "animating asked for no frame");
+        assert_eq!(calls(cx), Some(12), "asked frame by frame until animating was false");
+        let settled = calls(cx);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0, "a settled effect requests no frames");
+        assert_eq!(calls(cx), settled);
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 2, "both of glow's shapes were painted; bad drew nothing");
+
+        let status = view.update_in(cx, |this, window, cx| this.control(json!({ "status": {} }), window, cx));
+        let errors: Vec<String> = serde_json::from_value(status["errors"].clone()).unwrap();
+        assert!(errors.iter().any(|e| e.starts_with("mod bad: effect.js: shapes must be a list")), "{errors:?}");
+        let acts = effect_answers(&view, cx).into_iter().find(|(n, _)| n == "acts").expect("acts answered").1;
+        assert!(acts["refused"].as_str().unwrap().contains("while a frame paints"), "{acts}");
+
+        // With reduced motion nothing is asked or drawn.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        effect_draw(cx);
+        assert_eq!(calls(cx), settled);
+    }
+
+    #[test]
+    fn a_settled_effect_is_not_asked_again_until_something_changes() {
+        in_own_process("effect_idle_skips");
+    }
+
+    #[gpui::test]
+    fn effect_idle_skips(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_idle_skips") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "glow", "", json!({ "id": "root", "type": "row", "effects": ["glow"], "children": [] }));
+        effect_write(&crate::mods::app_dir().join("mods/glow"), "let n = 0;\n\
+            export function frame() { n += 1; return { n, shapes: [{ polygon: [[0, 0], [9, 0], [9, 9]], color: '#ff0000' }] }; }");
+        effect_rescan(&view, cx);
+        let calls = |cx: &mut gpui::VisualTestContext| effect_answers(&view, cx)[0].1["n"].as_u64().unwrap();
+        let settled = calls(cx);
+
+        // Redrawn for some other reason, with nothing it reads changed: not asked, still drawn.
+        effect_draw(cx);
+        effect_draw(cx);
+        assert_eq!(calls(cx), settled, "asked again though nothing changed");
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 1, "the last shapes were drawn again");
+
+        // The window changed size: asked again.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        effect_draw(cx);
+        assert_eq!(calls(cx), settled + 1);
+    }
+
+    #[test]
+    fn a_slow_effect_is_reported() {
+        in_own_process("effect_slow_reported");
+    }
+
+    #[gpui::test]
+    fn effect_slow_reported(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_slow_reported") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "slow", "", json!({ "id": "root", "type": "row", "effects": ["slow", "quick"], "children": [] }));
+        let mods = crate::mods::app_dir().join("mods");
+        effect_write(&mods.join("slow"), "export function frame() { const end = Date.now() + 25; while (Date.now() < end) {} return {}; }");
+        effect_write(&mods.join("quick"), "export function frame() { return {}; }");
+        effect_rescan(&view, cx);
+
+        let status = view.update_in(cx, |this, window, cx| this.control(json!({ "status": {} }), window, cx));
+        let errors: Vec<String> = serde_json::from_value(status["errors"].clone()).unwrap();
+        assert!(errors.iter().any(|e| e.starts_with("mod slow: effect.js: frame took ") && e.contains("ms; a frame has")), "{errors:?}");
+        assert!(!errors.iter().any(|e| e.starts_with("mod quick:")), "{errors:?}");
+    }
+
+    #[test]
+    fn the_guides_effect_example_draws() {
+        in_own_process("effect_guide_example");
+    }
+
+    #[gpui::test]
+    fn effect_guide_example(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_guide_example") {
+            return;
+        }
+        let guide = include_str!("../defaults/AGENTS.md");
+        let example = guide.split("```js\n// effect.js: ").nth(1).and_then(|rest| rest.split("```").next()).expect("the guide's effect.js example");
+        let (view, cx) = open_window(cx, "ring", "", json!({
+            "id": "main", "type": "block", "content": { "tab": "active" }, "effects": ["ring"]
+        }));
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.update(cx, |this, cx| {
+                this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+                assert!(this.model.focus_pane("pa"));
+                this.sync(window, cx);
+            });
+        });
+        effect_write(&crate::mods::app_dir().join("mods/ring"), &format!("// effect.js: {example}"));
+        effect_rescan(&view, cx);
+        effect_draw(cx);
+
+        let problems: Vec<String> = view.update(cx, |this, _| this.effects.borrow().errors().map(|(_, e)| e).collect());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 4, "a ring is four edges");
+        assert!(crate::mods::check_effect_mod(&crate::mods::app_dir().join("mods/ring")).unwrap(), "herdr-app check accepts it");
+    }
+
+    /// Every number as an f64: JSON from script writes 10.0 as 10.
+    fn effect_numbers(value: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::Number(n) => serde_json::json!(n.as_f64().unwrap()),
+            Value::Array(items) => Value::Array(items.iter().map(effect_numbers).collect()),
+            Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), effect_numbers(v))).collect()),
+            other => other.clone(),
+        }
+    }
+
+    fn effect_write(folder: &std::path::Path, source: &str) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("effect.js"), source).unwrap();
+        // The folder stamp is its newest file's time; make each write a new one.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    /// Picks up folder changes, waits for loads, and draws a frame.
+    fn effect_rescan(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) {
+        view.update_in(cx, |this, window, cx| this.sync_folders(window, cx));
+        cx.run_until_parked();
+        effect_draw(cx);
+    }
+
+    fn effect_draw(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn effect_answers(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) -> Vec<(String, serde_json::Value)> {
+        view.update(cx, |this, _| {
+            this.effects.borrow().answers().into_iter().filter_map(|(name, answer)| Some((name.to_owned(), answer?.clone()))).collect()
+        })
     }
 
     #[test]

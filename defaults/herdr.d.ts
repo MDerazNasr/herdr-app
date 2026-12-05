@@ -307,6 +307,7 @@ export function focused(): ({ space: string; tab: string; pane: string | null; t
  *  Unknown names warn and fall back to "menu". This replaces the menu, not its items.
  *  Opens a pointer popup with mod.json overlay width/height (default 220×260).
  *  Root `link_handlers?: string[]` selects terminal link mods in order.
+ *  Root `effects?: string[]` selects mods whose effect.js draws over the panes, in order.
  *  Root `options` declares options for Settings > Look in file order.
  *  A tab block's `content.pane.corners` takes `{ radii: [number, number, number, number], outside: string }`.
  *  The outside color must match the tab block's opaque solid background. */
@@ -513,6 +514,57 @@ export interface LinkClick {
 
 /** Signature of the named handleLink export from link.js. */
 export type HandleLink = (click: LinkClick) => "handled" | "pass" | Promise<"handled" | "pass">;
+
+/** What an effect mod's frame() gets, read while the window paints: this frame's positions. */
+export interface EffectFrame {
+  /** Milliseconds since effects first painted. */
+  now: number;
+  viewport: { width: number; height: number; scale: number; zoom: number };
+  /** Each terminal painted this frame, in pane order. Window px. */
+  cursors: EffectCursor[];
+  /** The same terminal panes' bounds. Mod panes are not listed. */
+  panes: EffectPane[];
+}
+
+export interface EffectCursor {
+  pane: string;
+  /** The terminal has the keyboard. */
+  focused: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  shape: "block" | "bar" | "underline" | "hollow";
+  /** "#rrggbbaa" */
+  color: string;
+  grid: { x: number; y: number; cell_width: number; cell_height: number };
+}
+
+export interface EffectPane {
+  pane: string;
+  focused: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** A filled polygon in window px: at least 3 and at most 256 [x, y] points. */
+export interface EffectShape {
+  polygon: number[][];
+  /** "#rgb", "#rrggbb" or "#rrggbbaa". */
+  color: string;
+}
+
+/** What frame() answers. At most 64 shapes. animating: ask again next frame. */
+export interface EffectOutput {
+  shapes?: EffectShape[];
+  animating?: boolean;
+}
+
+/** Signature of the named frame export from effect.js. Synchronous; it can't
+ *  call herdr functions (they throw while a frame paints). */
+export type EffectFrameExport = (input: EffectFrame) => EffectOutput | null | undefined;
 
 /** The props this copy of the mod was given in the layout (or overlay).
  *  A layout's terminal_menu mod gets {tab: "pane", target: {pane: string, terminal: string}, overlay: string}.

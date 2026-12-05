@@ -1073,6 +1073,9 @@ pub(crate) mod host;
 mod host_modules;
 mod code_cache;
 mod overlay;
+mod paint_function;
+pub(crate) use paint_function::painting;
+pub use paint_function::{PaintFunction, PreparedModule, prepare_paint_module};
 pub(crate) mod sandbox;
 mod scheduler;
 

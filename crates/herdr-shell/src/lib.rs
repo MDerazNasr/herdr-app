@@ -99,7 +99,7 @@ pub(crate) mod watch;
 pub use watch::application_file_counts;
 
 pub use anyhow;
-pub use value::set_pixel_scale;
+pub use value::{color_literal, set_pixel_scale};
 pub use assets::AppAssets;
 pub use capability::{Capabilities, ExecuteGrant, HttpRequestGrant, NetworkGrant};
 pub use component::ComponentArgs;
@@ -114,7 +114,9 @@ pub use component_registry::{
     MethodDescriptor, RegistryError, StateDescriptor, StateMethodDescriptor,
 };
 pub(crate) use component_registry::{ComponentCallbackValue, ComponentId, RecordedComponentMethod};
-pub use engine::{LoadedApplication, ShellRuntime};
+pub use engine::{
+    LoadedApplication, PaintFunction, PreparedModule, ShellRuntime, prepare_paint_module,
+};
 pub use error::ShellError;
 pub use gpui;
 pub use host_modules::{
