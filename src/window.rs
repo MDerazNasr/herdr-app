@@ -9602,18 +9602,28 @@ export default class Fixture extends View {
         let layout = json!({ "id": "root", "type": "row", "effects": ["glow"], "children": [] });
         let (view, cx) = open_window(cx, "glow", "", layout.clone());
         let folder = crate::mods::app_dir().join("mods/glow");
-        effect_write(&folder, "let n = 0; export function frame() { n += 1; return { version: 1, n }; }");
+        effect_write(&folder, "let n = 0; export function frame() { n += 1; return { version: 1, n, animating: true }; }");
         effect_rescan(&view, cx);
         let first = effect_answers(&view, cx);
         assert_eq!(first.len(), 1, "{first:?}");
         assert_eq!((first[0].0.as_str(), first[0].1["version"].clone()), ("glow", json!(1)));
-        effect_draw(cx);
+        assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) > 0, "animating asks for a frame");
+        cx.run_until_parked();
         let again = effect_answers(&view, cx);
-        assert!(again[0].1["n"].as_u64() > first[0].1["n"].as_u64(), "asked again on the next paint, with its state kept");
+        assert!(again[0].1["n"].as_u64() > first[0].1["n"].as_u64(), "asked again on the next frame, with its state kept");
 
         effect_write(&folder, "export function frame() { return { version: 2 }; }");
         effect_rescan(&view, cx);
         assert_eq!(effect_answers(&view, cx), [("glow".to_owned(), json!({ "version": 2 }))], "an edit reloads it");
+
+        // It draws; then an edit that doesn't load stops its drawing, not just its updates.
+        effect_write(&folder, "export function frame() { return { shapes: [{ polygon: [[0, 0], [9, 0], [9, 9]], color: '#ff0000' }] }; }");
+        effect_rescan(&view, cx);
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 1);
+        effect_write(&folder, "export function frame( {");
+        effect_rescan(&view, cx);
+        effect_draw(cx);
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 0, "a mod that failed to reload still drew its old shapes");
 
         let mut without = layout;
         without.as_object_mut().unwrap().remove("effects");
@@ -9797,6 +9807,59 @@ export default class Fixture extends View {
         cx.update(|_, cx| cx.set_reduce_motion(true));
         effect_draw(cx);
         assert_eq!(calls(cx), settled);
+    }
+
+    #[test]
+    fn a_settled_effect_is_not_asked_again_until_something_changes() {
+        in_own_process("effect_idle_skips");
+    }
+
+    #[gpui::test]
+    fn effect_idle_skips(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_idle_skips") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "glow", "", json!({ "id": "root", "type": "row", "effects": ["glow"], "children": [] }));
+        effect_write(&crate::mods::app_dir().join("mods/glow"), "let n = 0;\n\
+            export function frame() { n += 1; return { n, shapes: [{ polygon: [[0, 0], [9, 0], [9, 9]], color: '#ff0000' }] }; }");
+        effect_rescan(&view, cx);
+        let calls = |cx: &mut gpui::VisualTestContext| effect_answers(&view, cx)[0].1["n"].as_u64().unwrap();
+        let settled = calls(cx);
+
+        // Redrawn for some other reason, with nothing it reads changed: not asked, still drawn.
+        effect_draw(cx);
+        effect_draw(cx);
+        assert_eq!(calls(cx), settled, "asked again though nothing changed");
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 1, "the last shapes were drawn again");
+
+        // The window changed size: asked again.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        effect_draw(cx);
+        assert_eq!(calls(cx), settled + 1);
+    }
+
+    #[test]
+    fn a_slow_effect_is_reported() {
+        in_own_process("effect_slow_reported");
+    }
+
+    #[gpui::test]
+    fn effect_slow_reported(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_slow_reported") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "slow", "", json!({ "id": "root", "type": "row", "effects": ["slow", "quick"], "children": [] }));
+        let mods = crate::mods::app_dir().join("mods");
+        effect_write(&mods.join("slow"), "export function frame() { const end = Date.now() + 25; while (Date.now() < end) {} return {}; }");
+        effect_write(&mods.join("quick"), "export function frame() { return {}; }");
+        effect_rescan(&view, cx);
+
+        let status = view.update_in(cx, |this, window, cx| this.control(json!({ "status": {} }), window, cx));
+        let errors: Vec<String> = serde_json::from_value(status["errors"].clone()).unwrap();
+        assert!(errors.iter().any(|e| e.starts_with("mod slow: effect.js: frame took ") && e.contains("ms; a frame has")), "{errors:?}");
+        assert!(!errors.iter().any(|e| e.starts_with("mod quick:")), "{errors:?}");
     }
 
     /// Every number as an f64: JSON from script writes 10.0 as 10.

@@ -38,6 +38,10 @@ struct Slot {
     state: State,
     error: Option<String>,
     answer: Option<Value>,
+    /// What it drew last, drawn again on frames it isn't asked.
+    shapes: Vec<Shape>,
+    /// Its last call went over [`SLOW_FRAME`]; shown until a call doesn't.
+    slow: Option<std::time::Duration>,
 }
 
 /// The window's effect mods, in layout order.
@@ -49,7 +53,16 @@ pub(super) struct Effects {
     origin: Option<std::time::Instant>,
     /// Shapes painted in the last frame, across effects.
     painted: usize,
+    /// The input effects were last asked with, `now` left out; `None` asks
+    /// on the next frame whatever it brings.
+    asked: Option<Value>,
+    /// Some effect answered `animating` last time it was asked.
+    animating: bool,
 }
+
+/// A call that takes longer than this is reported: a frame at 120 Hz is
+/// 8.3 ms and the window has its own drawing to do in it. An assumed budget.
+pub(super) const SLOW_FRAME: std::time::Duration = std::time::Duration::from_millis(4);
 
 impl Effects {
     /// Matches the slots to `wanted` and answers the loads to start: a mod
@@ -64,7 +77,7 @@ impl Effects {
             }
             let kept = old.iter().position(|slot| &slot.name == name).map(|at| old.swap_remove(at));
             let found = folder(name);
-            let mut slot = kept.unwrap_or_else(|| Slot { name: name.clone(), stamp: None, load: 0, state: State::Failed, error: None, answer: None });
+            let mut slot = kept.unwrap_or_else(|| Slot { name: name.clone(), stamp: None, load: 0, state: State::Failed, error: None, answer: None, shapes: Vec::new(), slow: None });
             match found {
                 None => {
                     slot.stamp = None;
@@ -99,6 +112,8 @@ impl Effects {
             Ok(function) => {
                 slot.state = State::Ready(Rc::new(function));
                 slot.error = None;
+                slot.shapes.clear();
+                self.asked = None;
             }
             Err(error) => slot.fail(format!("{error:#}")),
         }
@@ -117,40 +132,52 @@ impl Effects {
     /// Asks every loaded effect for this frame and paints what each answers,
     /// in layout order. A throw or an answer that can't be drawn is that
     /// effect's error until it answers well again; the others still draw.
-    /// Answers whether any effect asked for another frame.
+    ///
+    /// When nothing an effect reads has changed (`now` aside) and none is
+    /// animating, they aren't asked: the window redrew for its own reasons,
+    /// and their last shapes are drawn again. Answers whether any effect
+    /// asked for another frame.
     pub fn paint(&mut self, input: &Value, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
-        let mut animating = false;
-        self.painted = 0;
+        let mut unchanged = input.clone();
+        if let Some(object) = unchanged.as_object_mut() {
+            object.remove("now");
+        }
+        if !self.animating && self.asked.as_ref() == Some(&unchanged) {
+            self.painted = paint_shapes(self.slots.iter().flat_map(|slot| &slot.shapes), window);
+            return false;
+        }
+        self.asked = Some(unchanged);
+        self.animating = false;
         for slot in &mut self.slots {
             let State::Ready(function) = &slot.state else { continue };
+            let started = std::time::Instant::now();
             let output = function.call(input, window, cx).map_err(|e| format!("{e:#}")).and_then(|answer| {
                 let output = parse_output(&answer);
                 slot.answer = Some(answer);
                 output
             });
+            let took = started.elapsed();
+            if took > SLOW_FRAME && slot.slow.is_none() {
+                tracing::warn!(mod_name = %slot.name, "effect.js: frame took {} ms", took.as_millis());
+            }
+            slot.slow = (took > SLOW_FRAME).then_some(took);
             match output {
                 Ok(output) => {
                     slot.error = None;
-                    animating |= output.animating;
-                    for shape in &output.shapes {
-                        let mut path = gpui::PathBuilder::fill();
-                        let points: Vec<_> = shape.points.iter().map(|&[x, y]| gpui::point(gpui::px(x), gpui::px(y))).collect();
-                        path.add_polygon(&points, true);
-                        if let Ok(path) = path.build() {
-                            window.paint_path(path, shape.color);
-                            self.painted += 1;
-                        }
-                    }
+                    self.animating |= output.animating;
+                    slot.shapes = output.shapes;
                 }
                 Err(error) => {
                     if slot.error.as_ref() != Some(&error) {
                         tracing::warn!(mod_name = %slot.name, "effect.js: {error}");
                     }
                     slot.error = Some(error);
+                    slot.shapes.clear();
                 }
             }
         }
-        animating
+        self.painted = paint_shapes(self.slots.iter().flat_map(|slot| &slot.shapes), window);
+        self.animating
     }
 
     /// How many shapes the last frame painted.
@@ -159,9 +186,16 @@ impl Effects {
         self.painted
     }
 
-    /// `(mod, error)` for each effect that failed to load or to answer.
-    pub fn errors(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.slots.iter().filter_map(|slot| Some((slot.name.as_str(), slot.error.as_deref()?)))
+    /// `(mod, problem)` for each effect that failed to load or to answer,
+    /// or whose last answer was slow.
+    pub fn errors(&self) -> impl Iterator<Item = (&str, String)> {
+        self.slots.iter().flat_map(|slot| {
+            let slow = slot.slow.map(|took| format!(
+                "frame took {} ms; a frame has about 8 ms for everything it draws (budget {} ms)",
+                took.as_millis(), SLOW_FRAME.as_millis()
+            ));
+            slot.error.clone().into_iter().chain(slow).map(|problem| (slot.name.as_str(), problem))
+        })
     }
 
     /// The last answer of each loaded effect, in layout order.
@@ -178,6 +212,7 @@ impl Slot {
         }
         self.state = State::Failed;
         self.answer = None;
+        self.shapes.clear();
         self.error = Some(error);
     }
 }
@@ -251,6 +286,21 @@ fn parse_shape(shape: &Value) -> Result<Shape, String> {
     Ok(Shape { points, color })
 }
 
+/// Fills each shape; answers how many were painted.
+fn paint_shapes<'a>(shapes: impl Iterator<Item = &'a Shape>, window: &mut gpui::Window) -> usize {
+    let mut painted = 0;
+    for shape in shapes {
+        let mut path = gpui::PathBuilder::fill();
+        let points: Vec<_> = shape.points.iter().map(|&[x, y]| gpui::point(gpui::px(x), gpui::px(y))).collect();
+        path.add_polygon(&points, true);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, shape.color);
+            painted += 1;
+        }
+    }
+    painted
+}
+
 /// `#rgb`, `#rrggbb` or `#rrggbbaa`.
 pub(super) fn parse_color(text: &str) -> Option<gpui::Hsla> {
     let hex = text.strip_prefix('#')?;
@@ -321,6 +371,11 @@ mod tests {
 
     fn names(loads: &[Load]) -> Vec<(&str, u64)> {
         loads.iter().map(|load| (load.name.as_str(), load.load)).collect()
+    }
+
+    /// The errors, borrowed for comparing with literals.
+    fn errors(effects: &Effects) -> Vec<(String, String)> {
+        effects.errors().map(|(name, error)| (name.to_owned(), error)).collect()
     }
 
     fn wanted(names: &[&str]) -> Vec<String> {
@@ -456,7 +511,7 @@ mod tests {
         effects.finish("glow", 1, Err(anyhow::anyhow!("stale")));
         assert_eq!(effects.errors().count(), 0, "the superseded load was ignored");
         effects.finish("glow", 2, Err(anyhow::anyhow!("current")));
-        assert_eq!(effects.errors().collect::<Vec<_>>(), [("glow", "current")]);
+        assert_eq!(errors(&effects), [("glow".into(), "current".into())]);
     }
 
     #[test]
@@ -469,8 +524,7 @@ mod tests {
         });
 
         assert_eq!(names(&loads), [("glow", 1)]);
-        let errors: Vec<_> = effects.errors().collect();
-        assert_eq!(errors, [("gone", "no mod folder named \"gone\""), ("plain", "the mod has no effect.js")]);
+        assert_eq!(errors(&effects), [("gone".into(), "no mod folder named \"gone\"".into()), ("plain".into(), "the mod has no effect.js".into())]);
     }
 
     #[test]
@@ -480,7 +534,7 @@ mod tests {
         effects.finish("glow", 1, Err(anyhow::anyhow!("syntax error")));
 
         assert!(effects.plan(&wanted(&["glow"]), |name| folder(name, 1)).is_empty(), "no retry until the folder changes");
-        assert_eq!(effects.errors().collect::<Vec<_>>(), [("glow", "syntax error")]);
+        assert_eq!(errors(&effects), [("glow".into(), "syntax error".into())]);
 
         let retry = effects.plan(&wanted(&["glow"]), |name| folder(name, 2));
         assert_eq!(names(&retry), [("glow", 2)]);
