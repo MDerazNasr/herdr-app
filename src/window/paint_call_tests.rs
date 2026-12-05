@@ -47,7 +47,8 @@ fn open<'a>(name: &str, cx: &'a mut TestAppContext) -> (Entity<Root>, Rc<RefCell
     let answers: Rc<RefCell<Vec<Value>>> = Rc::default();
     let seen = answers.clone();
     let (root, cx) = cx.add_window_view(move |window, cx| {
-        let frame = ShellRuntime::load_paint_function(&path, "effect.js", "frame", herdr_shell::policy::default(), window, cx)
+        let module = herdr_shell::prepare_paint_module(&path, "effect.js").expect("prepare the mod");
+        let frame = ShellRuntime::load_paint_function(module, "frame", herdr_shell::policy::default(), window, cx)
             .expect("load the mod");
         let terminal = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx));
         Root { terminal, frame: Rc::new(frame), answers: seen }

@@ -114,7 +114,9 @@ pub use component_registry::{
     MethodDescriptor, RegistryError, StateDescriptor, StateMethodDescriptor,
 };
 pub(crate) use component_registry::{ComponentCallbackValue, ComponentId, RecordedComponentMethod};
-pub use engine::{LoadedApplication, PaintFunction, ShellRuntime};
+pub use engine::{
+    LoadedApplication, PaintFunction, PreparedModule, ShellRuntime, prepare_paint_module,
+};
 pub use error::ShellError;
 pub use gpui;
 pub use host_modules::{

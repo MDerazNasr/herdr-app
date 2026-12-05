@@ -44,20 +44,48 @@ pub struct PaintFunction {
     runtime: Rc<ShellRuntime>,
 }
 
+/// A module found and its dependencies fetched, ready to load.
+///
+/// Preparing may fetch Git dependencies, so it is done off the UI thread and
+/// never while a frame paints; loading is then quick and runs on it.
+pub struct PreparedModule {
+    root: std::path::PathBuf,
+    entry: String,
+    dependencies: std::collections::BTreeMap<String, crate::dependencies::MaterializedDependency>,
+}
+
+/// Finds `entry` in `directory` and fetches what its manifest depends on.
+/// Blocking: call it from a background task.
+pub fn prepare_paint_module(directory: &Path, entry: &str) -> Result<PreparedModule> {
+    let (root, dependencies) = prepare_module(
+        &crate::dependencies::GitDependencyStore::for_user()?,
+        directory,
+        entry,
+    )?;
+    Ok(PreparedModule {
+        root,
+        entry: entry.to_owned(),
+        dependencies,
+    })
+}
+
 impl ShellRuntime {
-    /// Loads `entry` from `directory` in a runtime of its own and keeps its
-    /// `export`, which must be a function. The module's top level runs now,
-    /// with an event's powers, as a view's module would when it loads.
+    /// Loads a prepared module in a runtime of its own and keeps its `export`,
+    /// which must be a function. The module's top level runs now, with an
+    /// event's powers, as a view's module would when it loads.
     pub fn load_paint_function(
-        directory: &Path,
-        entry: &str,
+        module: PreparedModule,
         export: &str,
         policy: Rc<Policy>,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<PaintFunction> {
+        let PreparedModule {
+            root,
+            entry,
+            dependencies,
+        } = module;
         let runtime = Self::new_isolated()?;
-        let (root, dependencies) = prepare_module(&runtime.dependency_store, directory, entry)?;
         let lease = runtime
             .app_modules
             .register_with_dependencies(root.clone(), dependencies);

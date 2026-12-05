@@ -206,6 +206,13 @@ fn each_call_is_counted_as_frame_script_time(cx: &mut TestAppContext) {
     );
 }
 
+/// Preparing fetches dependencies, so it runs on a background thread.
+#[test]
+fn a_prepared_module_can_be_made_on_another_thread() {
+    fn send<T: Send + 'static>() {}
+    send::<crate::PreparedModule>();
+}
+
 fn setup(cx: &mut TestAppContext, source: &str) -> (tempfile::TempDir, VisualTestContext) {
     cx.update(crate::init);
     let dir = tempfile::tempdir().expect("temp dir");
@@ -216,16 +223,9 @@ fn setup(cx: &mut TestAppContext, source: &str) -> (tempfile::TempDir, VisualTes
 }
 
 fn load(context: &mut VisualTestContext, dir: &tempfile::TempDir) -> anyhow::Result<PaintFunction> {
-    let path = dir.path().to_path_buf();
+    let module = crate::prepare_paint_module(dir.path(), "effect.js")?;
     context.update(|window, cx| {
-        ShellRuntime::load_paint_function(
-            &path,
-            "effect.js",
-            "frame",
-            crate::policy::default(),
-            window,
-            cx,
-        )
+        ShellRuntime::load_paint_function(module, "frame", crate::policy::default(), window, cx)
     })
 }
 
