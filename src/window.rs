@@ -9862,6 +9862,40 @@ export default class Fixture extends View {
         assert!(!errors.iter().any(|e| e.starts_with("mod quick:")), "{errors:?}");
     }
 
+    #[test]
+    fn the_guides_effect_example_draws() {
+        in_own_process("effect_guide_example");
+    }
+
+    #[gpui::test]
+    fn effect_guide_example(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_guide_example") {
+            return;
+        }
+        let guide = include_str!("../defaults/AGENTS.md");
+        let example = guide.split("```js\n// effect.js: ").nth(1).and_then(|rest| rest.split("```").next()).expect("the guide's effect.js example");
+        let (view, cx) = open_window(cx, "ring", "", json!({
+            "id": "main", "type": "block", "content": { "tab": "active" }, "effects": ["ring"]
+        }));
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.update(cx, |this, cx| {
+                this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+                assert!(this.model.focus_pane("pa"));
+                this.sync(window, cx);
+            });
+        });
+        effect_write(&crate::mods::app_dir().join("mods/ring"), &format!("// effect.js: {example}"));
+        effect_rescan(&view, cx);
+        effect_draw(cx);
+
+        let problems: Vec<String> = view.update(cx, |this, _| this.effects.borrow().errors().map(|(_, e)| e).collect());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(view.update(cx, |this, _| this.effects.borrow().painted()), 4, "a ring is four edges");
+        assert!(crate::mods::check_effect_mod(&crate::mods::app_dir().join("mods/ring")).unwrap(), "herdr-app check accepts it");
+    }
+
     /// Every number as an f64: JSON from script writes 10.0 as 10.
     fn effect_numbers(value: &serde_json::Value) -> serde_json::Value {
         use serde_json::Value;
