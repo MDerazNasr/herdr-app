@@ -391,6 +391,8 @@ pub struct Person {
     pub font_ligatures: bool,
     /// Reorder right-to-left text in terminal panes.
     pub terminal_rtl: bool,
+    /// Animate the focused terminal's cursor motion with a trail.
+    pub cursor_trail: bool,
     /// Cell height multiplier, 0.8..2.
     pub terminal_line_height: f32,
     /// Cell width multiplier, 0.8..2.
@@ -477,6 +479,7 @@ impl Default for Person {
             font_weight_bold: None,
             font_ligatures: false,
             terminal_rtl: false,
+            cursor_trail: false,
             terminal_line_height: 1.0,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
@@ -529,6 +532,8 @@ pub struct Settings {
     pub colors: BTreeMap<String, String>,
     /// A draggable scroll position thumb at a terminal pane's right edge.
     pub pane_scrollbars: bool,
+    /// Animate the focused terminal's cursor motion with a trail.
+    pub cursor_trail: bool,
     /// Space between a terminal's edge and its text, in px: [x, y].
     pub terminal_padding: [f32; 2],
     /// 0..1: below 1, what's behind a terminal shows through.
@@ -570,6 +575,7 @@ impl Default for Settings {
             font_weight_bold: 700,
             font_ligatures: false,
             terminal_rtl: false,
+            cursor_trail: false,
             terminal_line_height: 1.0,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
@@ -616,6 +622,7 @@ impl Settings {
             font_weight_bold: look.font_weight_bold.or(person.font_weight_bold).unwrap_or(d.font_weight_bold),
             font_ligatures: person.font_ligatures,
             terminal_rtl: person.terminal_rtl,
+            cursor_trail: person.cursor_trail,
             terminal_line_height: look.terminal_line_height.unwrap_or(person.terminal_line_height).clamp(0.8, 2.0),
             terminal_cell_width: look.terminal_cell_width.unwrap_or(person.terminal_cell_width).clamp(0.8, 2.0),
             terminal_scroll_speed: look.terminal_scroll_speed.unwrap_or(person.terminal_scroll_speed).clamp(0.1, 5.0),
@@ -1053,6 +1060,19 @@ mod tests {
         let restored: Person = serde_json::from_str(&saved).unwrap();
         assert!(Settings::compose(&restored, &crate::layout::Look::default(), true).terminal_rtl);
         assert!(serde_json::from_str::<Person>(r#"{"terminal_rtl":"yes"}"#).is_err());
+    }
+
+    #[test]
+    fn cursor_trail_defaults_off_and_can_be_enabled() {
+        use super::*;
+        let person: Person = serde_json::from_str("{}").unwrap();
+        assert!(!Settings::compose(&person, &crate::layout::Look::default(), true).cursor_trail);
+        assert!(!Settings::default().cursor_trail);
+        let person: Person = serde_json::from_str(r#"{"cursor_trail":true}"#).unwrap();
+        let saved = serde_json::to_string(&person).unwrap();
+        let restored: Person = serde_json::from_str(&saved).unwrap();
+        assert!(Settings::compose(&restored, &crate::layout::Look::default(), true).cursor_trail);
+        assert!(serde_json::from_str::<Person>(r#"{"cursor_trail":"yes"}"#).is_err());
     }
 
     #[test]
