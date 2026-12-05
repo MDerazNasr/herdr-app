@@ -1756,25 +1756,25 @@ impl AppWindow {
         }
         let effects = self.effects.clone();
         let bounds = self.bounds.clone();
-        let mut terms: Vec<(String, String, Entity<TerminalView>)> = self.terms.iter()
-            .map(|(slot, t)| (slot.strip_suffix(SWAP).unwrap_or(slot).to_owned(), t.address.clone(), t.view.clone()))
+        let mut terms: Vec<(String, Entity<TerminalView>)> = self.terms.iter()
+            .map(|(slot, t)| (slot.strip_suffix(SWAP).unwrap_or(slot).to_owned(), t.view.clone()))
             .collect();
         terms.sort_by(|a, b| a.0.cmp(&b.0));
         Some(effect_layer::effect_layer(move |window, cx| {
             // Read in paint, after the panes painted: this frame's positions.
             let mut cursors = Vec::new();
             let mut panes = Vec::new();
-            for (pane, address, view) in &terms {
+            for (pane, view) in &terms {
                 let term = view.read(cx);
                 if !term.on_screen_this_frame() {
                     continue;
                 }
                 if let Some(report) = term.painted_cursor() {
-                    cursors.push(effects::cursor_input(pane, address, &report));
+                    cursors.push(effects::cursor_input(pane, &report));
                 }
                 if let Some(b) = bounds.borrow().get(pane) {
                     panes.push(serde_json::json!({
-                        "pane": pane, "terminal": address, "focused": term.owns_keyboard_focus(window, cx),
+                        "pane": pane, "focused": term.owns_keyboard_focus(window, cx),
                         "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
                         "width": f32::from(b.size.width), "height": f32::from(b.size.height),
                     }));
@@ -9715,7 +9715,7 @@ export default class Fixture extends View {
         let painted = |cx: &mut gpui::VisualTestContext, pane: &str| -> serde_json::Value {
             view.read_with(cx, |this, cx| {
                 let report = this.terms[pane].view.read(cx).painted_cursor().expect("painted");
-                effect_numbers(&super::effects::cursor_input(pane, &this.terms[pane].address, &report))
+                effect_numbers(&super::effects::cursor_input(pane, &report))
             })
         };
         assert_eq!(input["cursors"], json!([painted(cx, "pa"), painted(cx, "pb")]), "this frame's cursors, in pane order");
@@ -9725,7 +9725,7 @@ export default class Fixture extends View {
         let pane = |cx: &mut gpui::VisualTestContext, id: &str, focused: bool| -> serde_json::Value {
             view.read_with(cx, |this, _| {
                 let b = this.bounds.borrow()[id];
-                effect_numbers(&json!({ "pane": id, "terminal": this.terms[id].address, "focused": focused,
+                effect_numbers(&json!({ "pane": id, "focused": focused,
                     "x": f32::from(b.origin.x), "y": f32::from(b.origin.y), "width": f32::from(b.size.width), "height": f32::from(b.size.height) }))
             })
         };
@@ -9753,8 +9753,8 @@ export default class Fixture extends View {
         }));
         effect_draw(cx);
         let input = effect_answers(&view, cx).pop().unwrap().1;
-        let terminals: Vec<_> = input["cursors"].as_array().unwrap().iter().map(|c| c["terminal"].clone()).collect();
-        assert_eq!(terminals, [json!("t3")]);
+        let shown: Vec<_> = input["cursors"].as_array().unwrap().iter().map(|c| c["pane"].clone()).collect();
+        assert_eq!(shown, [json!("pc")]);
         assert_eq!(input["panes"].as_array().unwrap().len(), 1);
     }
 

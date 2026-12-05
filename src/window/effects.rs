@@ -303,11 +303,10 @@ fn paint_shapes<'a>(shapes: impl Iterator<Item = &'a Shape>, window: &mut gpui::
 
 /// One painted cursor as an effect mod receives it: window pixels, a shape
 /// name and a `#rrggbbaa` color.
-pub(super) fn cursor_input(pane: &str, terminal: &str, report: &crate::terminal::CursorReport) -> Value {
+pub(super) fn cursor_input(pane: &str, report: &crate::terminal::CursorReport) -> Value {
     let (origin, cell) = report.grid;
     serde_json::json!({
         "pane": pane,
-        "terminal": terminal,
         "focused": report.focused,
         "x": f32::from(report.cell.origin.x),
         "y": f32::from(report.cell.origin.y),
@@ -431,8 +430,8 @@ mod tests {
             grid: (point(px(14.), px(20.)), size(px(8.), px(20.))),
         };
 
-        assert_eq!(super::cursor_input("pa", "t1", &report), serde_json::json!({
-            "pane": "pa", "terminal": "t1", "focused": true,
+        assert_eq!(super::cursor_input("pa", &report), serde_json::json!({
+            "pane": "pa", "focused": true,
             "x": 30.0, "y": 40.0, "width": 16.0, "height": 20.0,
             "shape": "underline", "color": "#ff8000ff",
             "grid": { "x": 14.0, "y": 20.0, "cell_width": 8.0, "cell_height": 20.0 },

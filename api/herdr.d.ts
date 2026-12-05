@@ -528,7 +528,6 @@ export interface EffectFrame {
 
 export interface EffectCursor {
   pane: string;
-  terminal: string;
   /** The terminal has the keyboard. */
   focused: boolean;
   x: number;
@@ -543,7 +542,6 @@ export interface EffectCursor {
 
 export interface EffectPane {
   pane: string;
-  terminal: string;
   focused: boolean;
   x: number;
   y: number;
