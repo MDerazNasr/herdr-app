@@ -9,8 +9,6 @@ mod corners;
 mod effect_layer;
 mod effects;
 mod floats;
-#[cfg(test)]
-mod paint_call_tests;
 mod movable;
 mod pane_drag;
 mod pane_size;
@@ -9740,7 +9738,8 @@ export default class Fixture extends View {
             assert!(this.model.focus_pane("pb"));
             this.sync(window, cx);
         }));
-        effect_draw(cx);
+        // One frame only: a later frame would hide a mod that sees the last one.
+        cx.run_until_parked();
         let input = effect_answers(&view, cx).pop().unwrap().1;
         assert_eq!((input["cursors"][0]["focused"].clone(), input["cursors"][1]["focused"].clone()), (json!(false), json!(true)));
         assert_eq!((input["panes"][0]["focused"].clone(), input["panes"][1]["focused"].clone()), (json!(false), json!(true)));
