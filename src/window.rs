@@ -1755,8 +1755,40 @@ impl AppWindow {
             return None;
         }
         let effects = self.effects.clone();
+        let bounds = self.bounds.clone();
+        let mut terms: Vec<(String, String, Entity<TerminalView>)> = self.terms.iter()
+            .map(|(slot, t)| (slot.strip_suffix(SWAP).unwrap_or(slot).to_owned(), t.address.clone(), t.view.clone()))
+            .collect();
+        terms.sort_by(|a, b| a.0.cmp(&b.0));
         Some(effect_layer::effect_layer(move |window, cx| {
-            effects.borrow_mut().paint(&serde_json::json!({}), window, cx);
+            // Read in paint, after the panes painted: this frame's positions.
+            let mut cursors = Vec::new();
+            let mut panes = Vec::new();
+            for (pane, address, view) in &terms {
+                let term = view.read(cx);
+                if !term.on_screen_this_frame() {
+                    continue;
+                }
+                if let Some(report) = term.painted_cursor() {
+                    cursors.push(effects::cursor_input(pane, address, &report));
+                }
+                if let Some(b) = bounds.borrow().get(pane) {
+                    panes.push(serde_json::json!({
+                        "pane": pane, "terminal": address, "focused": term.owns_keyboard_focus(window, cx),
+                        "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
+                        "width": f32::from(b.size.width), "height": f32::from(b.size.height),
+                    }));
+                }
+            }
+            let size = window.viewport_size();
+            let mut effects = effects.borrow_mut();
+            let input = serde_json::json!({
+                "now": effects.millis_since_first_frame(cx.background_executor().now()),
+                "viewport": { "width": f32::from(size.width), "height": f32::from(size.height), "scale": window.scale_factor(), "zoom": settings::zoom() },
+                "cursors": cursors,
+                "panes": panes,
+            });
+            effects.paint(&input, window, cx);
             false
         }))
     }
@@ -9639,6 +9671,93 @@ export default class Fixture extends View {
         effect_rescan(&view, cx);
         assert!(view.update(cx, |this, _| this.effects.borrow().is_empty()), "an effect.js alone doesn't run: the layout lists effects");
         assert!(view.update(cx, |this, _| this.effect_layer().is_none()));
+    }
+
+    #[test]
+    fn effect_mods_get_what_this_frame_painted() {
+        in_own_process("effect_input_same_frame");
+    }
+
+    #[gpui::test]
+    fn effect_input_same_frame(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_input_same_frame") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "echo", "", json!({
+            "id": "main", "type": "block", "content": { "tab": "active" }, "effects": ["echo"]
+        }));
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.update(cx, |this, cx| {
+                this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+                assert!(this.model.split("pa", crate::layout::Axis::Row, "pb", "t2"));
+                this.model.add_tab("s1", crate::model::Tab::new("b", "b", "pc", "t3"));
+                this.model.select_tab("a");
+                assert!(this.model.focus_pane("pa"));
+                this.sync(window, cx);
+            });
+        });
+        effect_write(&crate::mods::app_dir().join("mods/echo"), "export function frame(input) { return input; }");
+        effect_rescan(&view, cx);
+        effect_draw(cx);
+
+        let input = effect_numbers(&effect_answers(&view, cx).pop().expect("the mod answered").1);
+        let painted = |cx: &mut gpui::VisualTestContext, pane: &str| -> serde_json::Value {
+            view.read_with(cx, |this, cx| {
+                let report = this.terms[pane].view.read(cx).painted_cursor().expect("painted");
+                effect_numbers(&super::effects::cursor_input(pane, &this.terms[pane].address, &report))
+            })
+        };
+        assert_eq!(input["cursors"], json!([painted(cx, "pa"), painted(cx, "pb")]), "this frame's cursors, in pane order");
+        assert_eq!(input["cursors"][0]["focused"], json!(true));
+        assert_eq!(input["cursors"][1]["focused"], json!(false));
+
+        let pane = |cx: &mut gpui::VisualTestContext, id: &str, focused: bool| -> serde_json::Value {
+            view.read_with(cx, |this, _| {
+                let b = this.bounds.borrow()[id];
+                effect_numbers(&json!({ "pane": id, "terminal": this.terms[id].address, "focused": focused,
+                    "x": f32::from(b.origin.x), "y": f32::from(b.origin.y), "width": f32::from(b.size.width), "height": f32::from(b.size.height) }))
+            })
+        };
+        assert_eq!(input["panes"], json!([pane(cx, "pa", true), pane(cx, "pb", false)]));
+        let (size, scale) = cx.update(|window, _| (window.viewport_size(), window.scale_factor()));
+        assert_eq!(input["viewport"], effect_numbers(&json!({ "width": f32::from(size.width), "height": f32::from(size.height), "scale": scale, "zoom": crate::settings::zoom() })));
+        let first_now = input["now"].as_f64().expect("now");
+
+        // Focus moves right: the very next frame says so.
+        cx.executor().advance_clock(std::time::Duration::from_millis(250));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.focus_pane("pb"));
+            this.sync(window, cx);
+        }));
+        effect_draw(cx);
+        let input = effect_answers(&view, cx).pop().unwrap().1;
+        assert_eq!((input["cursors"][0]["focused"].clone(), input["cursors"][1]["focused"].clone()), (json!(false), json!(true)));
+        assert_eq!((input["panes"][0]["focused"].clone(), input["panes"][1]["focused"].clone()), (json!(false), json!(true)));
+        assert_eq!(input["now"].as_f64().unwrap() - first_now, 250.0, "now is the frame's clock, in ms");
+
+        // Another tab: only its terminal is on screen.
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.select_tab("b"));
+            this.sync(window, cx);
+        }));
+        effect_draw(cx);
+        let input = effect_answers(&view, cx).pop().unwrap().1;
+        let terminals: Vec<_> = input["cursors"].as_array().unwrap().iter().map(|c| c["terminal"].clone()).collect();
+        assert_eq!(terminals, [json!("t3")]);
+        assert_eq!(input["panes"].as_array().unwrap().len(), 1);
+    }
+
+    /// Every number as an f64: JSON from script writes 10.0 as 10.
+    fn effect_numbers(value: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::Number(n) => serde_json::json!(n.as_f64().unwrap()),
+            Value::Array(items) => Value::Array(items.iter().map(effect_numbers).collect()),
+            Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), effect_numbers(v))).collect()),
+            other => other.clone(),
+        }
     }
 
     fn effect_write(folder: &std::path::Path, source: &str) {

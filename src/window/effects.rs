@@ -45,6 +45,8 @@ struct Slot {
 pub(super) struct Effects {
     slots: Vec<Slot>,
     loads: u64,
+    /// The first painted frame: `now` counts from here.
+    origin: Option<std::time::Instant>,
 }
 
 impl Effects {
@@ -100,6 +102,12 @@ impl Effects {
         }
     }
 
+    /// Milliseconds from the first frame effects painted to `now`.
+    pub fn millis_since_first_frame(&mut self, now: std::time::Instant) -> f64 {
+        let origin = *self.origin.get_or_insert(now);
+        now.saturating_duration_since(origin).as_secs_f64() * 1000.0
+    }
+
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -149,6 +157,45 @@ impl Slot {
     }
 }
 
+/// One painted cursor as an effect mod receives it: window pixels, a shape
+/// name and a `#rrggbbaa` color.
+pub(super) fn cursor_input(pane: &str, terminal: &str, report: &crate::terminal::CursorReport) -> Value {
+    let (origin, cell) = report.grid;
+    serde_json::json!({
+        "pane": pane,
+        "terminal": terminal,
+        "focused": report.focused,
+        "x": f32::from(report.cell.origin.x),
+        "y": f32::from(report.cell.origin.y),
+        "width": f32::from(report.cell.size.width),
+        "height": f32::from(report.cell.size.height),
+        "shape": shape_name(report.shape),
+        "color": color_hex(report.color),
+        "grid": {
+            "x": f32::from(origin.x),
+            "y": f32::from(origin.y),
+            "cell_width": f32::from(cell.width),
+            "cell_height": f32::from(cell.height),
+        },
+    })
+}
+
+pub(super) fn shape_name(shape: crate::vt::CursorShape) -> &'static str {
+    use crate::vt::CursorShape;
+    match shape {
+        CursorShape::Block => "block",
+        CursorShape::Bar => "bar",
+        CursorShape::Underline => "underline",
+        CursorShape::Hollow => "hollow",
+    }
+}
+
+pub(super) fn color_hex(color: gpui::Hsla) -> String {
+    let rgba = gpui::Rgba::from(color);
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    format!("#{:02x}{:02x}{:02x}{:02x}", byte(rgba.r), byte(rgba.g), byte(rgba.b), byte(rgba.a))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Effects, Folder, Load};
@@ -168,6 +215,39 @@ mod tests {
 
     fn wanted(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_cursor_is_given_as_plain_numbers_names_and_a_hex_color() {
+        use crate::{terminal::CursorReport, vt::CursorShape};
+        use gpui::{Bounds, point, px, rgb, size};
+        let report = CursorReport {
+            cell: Bounds::new(point(px(30.), px(40.)), size(px(16.), px(20.))),
+            shape: CursorShape::Underline,
+            color: rgb(0xff8000).into(),
+            focused: true,
+            grid: (point(px(14.), px(20.)), size(px(8.), px(20.))),
+        };
+
+        assert_eq!(super::cursor_input("pa", "t1", &report), serde_json::json!({
+            "pane": "pa", "terminal": "t1", "focused": true,
+            "x": 30.0, "y": 40.0, "width": 16.0, "height": 20.0,
+            "shape": "underline", "color": "#ff8000ff",
+            "grid": { "x": 14.0, "y": 20.0, "cell_width": 8.0, "cell_height": 20.0 },
+        }));
+    }
+
+    #[test]
+    fn every_cursor_shape_has_a_name() {
+        use crate::vt::CursorShape;
+        let names: Vec<_> = [CursorShape::Block, CursorShape::Bar, CursorShape::Underline, CursorShape::Hollow].into_iter().map(super::shape_name).collect();
+        assert_eq!(names, ["block", "bar", "underline", "hollow"]);
+    }
+
+    #[test]
+    fn a_color_keeps_its_alpha() {
+        let half: gpui::Hsla = gpui::Rgba { r: 0.0, g: 0.0, b: 1.0, a: 0.5 }.into();
+        assert_eq!(super::color_hex(half), "#0000ff80");
     }
 
     #[test]
