@@ -583,6 +583,9 @@ pub struct Node {
     /// Root only: mods that can handle a terminal link, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub link_handlers: Vec<String>,
+    /// Root only: mods that draw over the window (each has an `effect.js`), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<String>,
     /// Root only: the mod that shows notifications (default: `toast`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toast: Option<String>,
@@ -652,6 +655,7 @@ impl Node {
             preview: None,
             terminal_menu: None,
             link_handlers: Vec::new(),
+            effects: Vec::new(),
             toast: None,
             window_drag: false,
             window_blur: false,

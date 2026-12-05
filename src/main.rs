@@ -120,16 +120,16 @@ fn main() {
         mods::install_check_policy();
         if args[1] == "check" && let Some(path) = link_check_path(&args[2..]) {
             let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
-            match mods::check_link_mod(dir) {
-                Ok(true) if dir.join("link.js").is_file() && !dir.join("main.js").is_file() => {
-                    println!("check passed: {}", dir.display());
-                    return;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    eprintln!("herdr-app check: {error:#}");
-                    std::process::exit(1);
-                }
+            let link = mods::check_link_mod(dir);
+            let effect = mods::check_effect_mod(dir).map_err(|e| e.context("effect.js"));
+            for error in [link.as_ref().err(), effect.as_ref().err()].into_iter().flatten() {
+                eprintln!("herdr-app check: {error:#}");
+            }
+            let (Ok(link), Ok(effect)) = (link, effect) else { std::process::exit(1) };
+            // Without a view there is nothing more for gpui-shell's checker to load.
+            if !dir.join("main.js").is_file() && ((link && dir.join("link.js").is_file()) || effect) {
+                println!("check passed: {}", dir.display());
+                return;
             }
         }
         herdr_shell::host::main_with_components(herdr_shell::FrozenComponentRegistry::default());

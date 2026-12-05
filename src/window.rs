@@ -6,9 +6,8 @@
 
 use crate::hc::Core;
 mod corners;
-// Added to the window in a later commit of this branch.
-#[cfg_attr(not(test), allow(dead_code))]
 mod effect_layer;
+mod effects;
 mod floats;
 #[cfg(test)]
 mod paint_call_tests;
@@ -488,6 +487,8 @@ pub struct AppWindow {
     toast_scroll: ScrollHandle,
     folders: BTreeMap<String, Found>,
     link_handlers: Rc<RefCell<crate::links::Handlers>>,
+    /// The layout's effect mods, asked what to draw while the window paints.
+    effects: Rc<RefCell<effects::Effects>>,
     failed_link_enrollments: HashSet<String>,
     link_errors: BTreeMap<String, String>,
     link_tasks: HashMap<String, Task<()>>,
@@ -625,6 +626,7 @@ impl AppWindow {
             toast_scroll: ScrollHandle::new(),
             folders: mods::scan(&BTreeMap::new()),
             link_handlers: Rc::default(),
+            effects: Rc::default(),
             failed_link_enrollments: HashSet::new(),
             link_errors: BTreeMap::new(),
             link_tasks: HashMap::new(),
@@ -1723,6 +1725,42 @@ impl AppWindow {
         }
     }
 
+    /// Loads the layout's effect mods that are new or changed, off the frame
+    /// path: Git dependencies are fetched on the background executor.
+    fn refresh_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = &self.folders;
+        let loads = self.effects.borrow_mut().plan(&self.chrome.effects, |name| {
+            folders.get(name).map(|f| effects::Folder { dir: f.dir.clone(), stamp: f.stamp, has_effect: f.has_effect })
+        });
+        for effects::Load { name, dir, load } in loads {
+            let prepare = cx.background_executor().spawn(async move { herdr_shell::prepare_paint_module(&dir, "effect.js") });
+            cx.spawn_in(window, async move |this, cx| {
+                let prepared = prepare.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let loaded = prepared.and_then(|module| {
+                        ShellRuntime::load_paint_function(module, "frame", mods::effect_policy(&name), window, cx)
+                    });
+                    this.effects.borrow_mut().finish(&name, load, loaded);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// The layer effect mods draw in, between the panes and the overlays; none
+    /// when the layout lists no effects.
+    fn effect_layer(&self) -> Option<AnyElement> {
+        if self.effects.borrow().is_empty() {
+            return None;
+        }
+        let effects = self.effects.clone();
+        Some(effect_layer::effect_layer(move |window, cx| {
+            effects.borrow_mut().paint(&serde_json::json!({}), window, cx);
+            false
+        }))
+    }
+
     fn refresh_link_handlers(&self) {
         *self.link_handlers.borrow_mut() = self.chrome.link_handlers.iter().filter_map(|id| {
             let rules = &self.folders.get(id)?.link_rules;
@@ -1745,6 +1783,7 @@ impl AppWindow {
             self.refresh_snapshot_mods(cx);
         }
         self.refresh_link_handlers();
+        self.refresh_effects(window, cx);
         self.model.order_spaces();
         let (model, live) = (&self.model, &self.live);
         self.swapped.retain(|p, a| model.address_of(p).is_some() && live.contains_key(a));
@@ -4476,6 +4515,7 @@ impl AppWindow {
                 .chain(self.copies.values().filter_map(|c| Some(format!("mod {}: {}", c.inst.name, c.error.as_ref()?))))
                 .chain(self.folders.iter().filter_map(|(id, f)| Some(format!("mod {id}: {}", f.manifest_error.as_ref()?))))
                 .chain(self.link_errors.iter().map(|(id, err)| format!("mod {id}: link.js: {err}")))
+                .chain(self.effects.borrow().errors().map(|(id, err)| format!("mod {id}: effect.js: {err}")))
                 .chain(self.documents.iter().filter_map(|(m, s)| s.error.as_ref().map(|e| format!("layout {}: {e}", if m.is_empty() { "local" } else { m }))))
                 .collect();
             return json!({
@@ -4795,6 +4835,7 @@ impl AppWindow {
             self.sync(window, cx);
         } else {
             self.refresh_link_handlers();
+            self.refresh_effects(window, cx);
             if !edited.is_empty() {
                 cx.notify();
             }
@@ -5965,6 +6006,7 @@ fn dock(root: &mut Node, block: Node, place: &str, wrapper_id: String) {
     let toast = old.toast.take();
     let terminal_menu = old.terminal_menu.take();
     let link_handlers = std::mem::take(&mut old.link_handlers);
+    let effects = std::mem::take(&mut old.effects);
     let options = old.options.take();
     let children = if first { vec![block, old] } else { vec![old, block] };
     let mut wrapper = Node::container(wrapper_id, axis, children);
@@ -5972,6 +6014,7 @@ fn dock(root: &mut Node, block: Node, place: &str, wrapper_id: String) {
     wrapper.toast = toast;
     wrapper.terminal_menu = terminal_menu;
     wrapper.link_handlers = link_handlers;
+    wrapper.effects = effects;
     wrapper.divider = Some(Divider { width: 1.0, color: "border".into(), hover: None, active: None });
     *root = wrapper;
 }
@@ -6279,6 +6322,7 @@ impl Render for AppWindow {
                 this.finish_divider_drag(window, cx);
             }))
             .child(tree)
+            .children(self.effect_layer())
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
@@ -6948,6 +6992,28 @@ mod tests {
         root.terminal_menu = Some("personal-menu".into());
         let restored: super::Node = serde_json::from_value(serde_json::to_value(&root).unwrap()).unwrap();
         assert_eq!(restored.terminal_menu.as_deref(), Some("personal-menu"));
+    }
+
+    #[test]
+    fn effects_is_a_root_layout_list_that_roundtrips() {
+        let mut root = super::default_layout("main");
+        assert!(root.effects.is_empty());
+        assert!(serde_json::to_value(&root).unwrap().get("effects").is_none());
+        root.effects = vec!["glow".into(), "cursor-trail".into()];
+        let restored: super::Node = serde_json::from_value(serde_json::to_value(&root).unwrap()).unwrap();
+        assert_eq!(restored.effects, ["glow", "cursor-trail"]);
+    }
+
+    #[test]
+    fn docking_a_block_keeps_the_effects_list() {
+        use super::{Content, Node};
+        let mut root: Node = serde_json::from_value(serde_json::json!({
+            "id": "root", "type": "column", "effects": ["glow"], "children": []
+        })).unwrap();
+        let block = Node::block("b1", Content::Mod { name: "side".into(), props: serde_json::Value::Null });
+        super::dock(&mut root, block, "right", "r1".into());
+        assert_eq!(root.id, "r1", "docking along the other axis wraps the root");
+        assert_eq!(root.effects, ["glow"]);
     }
 
     /// Runs `window::tests::<name>` alone in a test process of its own, on a
@@ -9489,6 +9555,115 @@ export default class Fixture extends View {
         });
         let scroll_y = view.update(cx, |this, _| this.toast_scroll.offset().y);
         assert_eq!(scroll_y, gpui::px(-120.0), "the visible card scrolls the stack over the dialog");
+    }
+
+    #[test]
+    fn effect_mods_load_from_the_layout_reload_on_edit_and_unload() {
+        in_own_process("effect_mod_lifecycle");
+    }
+
+    #[gpui::test]
+    fn effect_mod_lifecycle(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_mod_lifecycle") {
+            return;
+        }
+        let layout = json!({ "id": "root", "type": "row", "effects": ["glow"], "children": [] });
+        let (view, cx) = open_window(cx, "glow", "", layout.clone());
+        let folder = crate::mods::app_dir().join("mods/glow");
+        effect_write(&folder, "let n = 0; export function frame() { n += 1; return { version: 1, n }; }");
+        effect_rescan(&view, cx);
+        let first = effect_answers(&view, cx);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!((first[0].0.as_str(), first[0].1["version"].clone()), ("glow", json!(1)));
+        effect_draw(cx);
+        let again = effect_answers(&view, cx);
+        assert!(again[0].1["n"].as_u64() > first[0].1["n"].as_u64(), "asked again on the next paint, with its state kept");
+
+        effect_write(&folder, "export function frame() { return { version: 2 }; }");
+        effect_rescan(&view, cx);
+        assert_eq!(effect_answers(&view, cx), [("glow".to_owned(), json!({ "version": 2 }))], "an edit reloads it");
+
+        let mut without = layout;
+        without.as_object_mut().unwrap().remove("effects");
+        std::fs::write(super::layout_path("test"), without.to_string()).unwrap();
+        view.update_in(cx, |this, window, cx| this.check_layout_file(window, cx));
+        cx.run_until_parked();
+        effect_draw(cx);
+        assert!(effect_answers(&view, cx).is_empty(), "taken out of the layout, it is unloaded");
+        assert!(view.update(cx, |this, _| this.effects.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_broken_or_missing_effect_mod_is_reported_and_the_others_still_run() {
+        in_own_process("effect_mod_errors");
+    }
+
+    #[gpui::test]
+    fn effect_mod_errors(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_mod_errors") {
+            return;
+        }
+        let layout = json!({ "id": "root", "type": "row", "effects": ["broken", "nowhere", "glow", "throws"], "children": [] });
+        let (view, cx) = open_window(cx, "glow", "", layout);
+        let mods = crate::mods::app_dir().join("mods");
+        effect_write(&mods.join("glow"), "export function frame() { return 'ok'; }");
+        effect_write(&mods.join("broken"), "export function frame( {");
+        effect_write(&mods.join("throws"), "export function frame() { throw new Error('bad frame'); }");
+        effect_rescan(&view, cx);
+
+        assert_eq!(effect_answers(&view, cx).into_iter().filter(|(_, a)| a == &json!("ok")).count(), 1);
+        let status = view.update_in(cx, |this, window, cx| this.control(json!({ "status": {} }), window, cx));
+        let errors: Vec<String> = serde_json::from_value(status["errors"].clone()).unwrap();
+        let about = |name: &str| errors.iter().find(|e| e.starts_with(&format!("mod {name}: effect.js: "))).cloned();
+        assert!(about("broken").is_some_and(|e| e.contains("effect.js?v=")), "a syntax error names where it is: {errors:?}");
+        assert!(about("nowhere").is_some_and(|e| e.contains("no mod folder")), "{errors:?}");
+        assert!(about("throws").is_some_and(|e| e.contains("bad frame")), "{errors:?}");
+        assert!(about("glow").is_none(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_layout_without_effects_has_no_effect_layer() {
+        in_own_process("effect_mod_absent");
+    }
+
+    #[gpui::test]
+    fn effect_mod_absent(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("effect_mod_absent") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "glow", "", json!({ "id": "root", "type": "row", "children": [] }));
+        effect_write(&crate::mods::app_dir().join("mods/glow"), "export function frame() { return 1; }");
+        effect_rescan(&view, cx);
+        assert!(view.update(cx, |this, _| this.effects.borrow().is_empty()), "an effect.js alone doesn't run: the layout lists effects");
+        assert!(view.update(cx, |this, _| this.effect_layer().is_none()));
+    }
+
+    fn effect_write(folder: &std::path::Path, source: &str) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("effect.js"), source).unwrap();
+        // The folder stamp is its newest file's time; make each write a new one.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    /// Picks up folder changes, waits for loads, and draws a frame.
+    fn effect_rescan(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) {
+        view.update_in(cx, |this, window, cx| this.sync_folders(window, cx));
+        cx.run_until_parked();
+        effect_draw(cx);
+    }
+
+    fn effect_draw(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn effect_answers(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) -> Vec<(String, serde_json::Value)> {
+        view.update(cx, |this, _| {
+            this.effects.borrow().answers().into_iter().filter_map(|(name, answer)| Some((name.to_owned(), answer?.clone()))).collect()
+        })
     }
 
     #[test]

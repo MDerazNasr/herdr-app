@@ -490,6 +490,8 @@ pub struct Found {
     pub dir: PathBuf,
     pub hint: Hint,
     pub has_view: bool,
+    /// Has an `effect.js` the layout's `effects` can list.
+    pub has_effect: bool,
     pub link_rules: Rc<[links::Rule]>,
     pub stamp: SystemTime,
     pub manifest_error: Option<String>,
@@ -513,8 +515,9 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
             let dir = e.path();
             let has_view = dir.join("main.js").is_file();
             let has_link = dir.join("link.js").is_file();
+            let has_effect = dir.join("effect.js").is_file();
             let manifest_path = dir.join("mod.json");
-            if !has_view && !has_link && !manifest_path.is_file() {
+            if !has_view && !has_link && !has_effect && !manifest_path.is_file() {
                 return None;
             }
             let source = std::fs::read_to_string(manifest_path);
@@ -528,7 +531,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
                 }
                 Err(error) => (previous_rules.cloned().unwrap_or_default(), Some(error)),
             };
-            if !has_view && !has_link && link_rules.is_empty() && manifest_error.is_none() {
+            if !has_view && !has_link && !has_effect && link_rules.is_empty() && manifest_error.is_none() {
                 return None;
             }
             let stamp = std::fs::read_dir(&dir)
@@ -538,7 +541,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
                 .filter_map(|f| f.metadata().ok()?.modified().ok())
                 .max()
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((id, Found { dir, hint, has_view, link_rules, stamp, manifest_error }))
+            Some((id, Found { dir, hint, has_view, has_effect, link_rules, stamp, manifest_error }))
         })
         .collect()
 }
@@ -1770,6 +1773,11 @@ pub fn handle_link(
     }
 }
 
+/// The authority an effect mod's `effect.js` runs under: its own, as its views'.
+pub fn effect_policy(name: &str) -> Rc<herdr_shell::policy::Policy> {
+    Rc::new(mod_policy(&Instance { name: name.to_owned(), props: Value::Null }).1)
+}
+
 pub fn check_link_mod(dir: &Path) -> anyhow::Result<bool> {
     let has_link = dir.join("link.js").is_file();
     let standalone = has_link && !dir.join("main.js").is_file();
@@ -1781,6 +1789,16 @@ pub fn check_link_mod(dir: &Path) -> anyhow::Result<bool> {
         herdr_shell::ShellRuntime::check_module(dir, "link.js", "handleLink")?;
     }
     Ok(handles_links)
+}
+
+/// `herdr-app check` on a mod with an `effect.js`: it must export `frame`.
+/// Answers whether there was one to check.
+pub fn check_effect_mod(dir: &Path) -> anyhow::Result<bool> {
+    if !dir.join("effect.js").is_file() {
+        return Ok(false);
+    }
+    herdr_shell::ShellRuntime::check_module(dir, "effect.js", "frame")?;
+    Ok(true)
 }
 
 fn picked_files(paths: Option<Vec<PathBuf>>) -> herdr_shell::HostResult {
@@ -1856,6 +1874,36 @@ mod tests {
         let links = scan_dir(&root, "", &views);
         assert_eq!(links["example"].manifest_error.as_deref(), Some(error.as_str()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_mod_with_only_an_effect_is_found_and_marked() {
+        let root = std::env::temp_dir().join(format!("herdr-effect-scan-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("glow")).unwrap();
+        std::fs::write(root.join("glow/effect.js"), "export function frame() {}").unwrap();
+        std::fs::create_dir_all(root.join("panel")).unwrap();
+        std::fs::write(root.join("panel/main.js"), "export default class {}").unwrap();
+
+        let found = scan_dir(&root, "", &BTreeMap::new());
+
+        assert!(found["glow"].has_effect && !found["glow"].has_view);
+        assert!(!found["panel"].has_effect);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn check_validates_an_effects_frame_export() {
+        let dir = std::env::temp_dir().join(format!("herdr-effect-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.js"), "export default class {}").unwrap();
+        assert!(!check_effect_mod(&dir).unwrap(), "a mod without effect.js is not an effect");
+
+        std::fs::write(dir.join("effect.js"), "export function draw() {}").unwrap();
+        assert!(check_effect_mod(&dir).unwrap_err().to_string().contains("frame"));
+
+        std::fs::write(dir.join("effect.js"), "export function frame(input) { return { shapes: [] }; }").unwrap();
+        assert!(check_effect_mod(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
