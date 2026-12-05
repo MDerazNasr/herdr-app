@@ -8,10 +8,10 @@ const fresh = async () => (await import(`./effect.js?copy=${copies++}`)).frame;
 const VIEW = { width: 800, height: 600, scale: 2, zoom: 1 };
 const GRID = { x: 0, y: 0, cell_width: 8, cell_height: 16 };
 const cursor = (pane, x, extra = {}) => ({
-  pane, terminal: `t${pane}`, focused: true, x, y: 0, width: 8, height: 16,
+  pane, focused: true, x, y: 0, width: 8, height: 16,
   shape: "block", color: "#c0caf5ff", grid: GRID, ...extra,
 });
-const pane = (id, x, focused = true) => ({ pane: id, terminal: `t${id}`, focused, x, y: 0, width: 400, height: 600 });
+const pane = (id, x, focused = true) => ({ pane: id, focused, x, y: 0, width: 400, height: 600 });
 const input = (now, cursors, panes = cursors.map((c) => pane(c.pane, 0, c.focused))) =>
   ({ now, viewport: VIEW, cursors, panes });
 
