@@ -10,6 +10,8 @@ mod corners;
 #[cfg_attr(not(test), allow(dead_code))]
 mod effect_layer;
 mod floats;
+#[cfg(test)]
+mod paint_call_tests;
 mod movable;
 mod pane_drag;
 mod pane_size;
