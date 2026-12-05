@@ -281,7 +281,7 @@ fn parse_shape(shape: &Value) -> Result<Shape, String> {
             _ => Err(format!("each point must be [x, y] with finite numbers, not {point}")),
         }
     }).collect::<Result<_, _>>()?;
-    let color = shape.get("color").and_then(Value::as_str).and_then(parse_color)
+    let color = shape.get("color").and_then(Value::as_str).and_then(herdr_shell::color_literal)
         .ok_or_else(|| format!("needs a color \"#rgb\", \"#rrggbb\" or \"#rrggbbaa\", not {}", shape.get("color").unwrap_or(&Value::Null)))?;
     Ok(Shape { points, color })
 }
@@ -299,22 +299,6 @@ fn paint_shapes<'a>(shapes: impl Iterator<Item = &'a Shape>, window: &mut gpui::
         }
     }
     painted
-}
-
-/// `#rgb`, `#rrggbb` or `#rrggbbaa`.
-pub(super) fn parse_color(text: &str) -> Option<gpui::Hsla> {
-    let hex = text.strip_prefix('#')?;
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let long = match hex.len() {
-        3 => hex.chars().flat_map(|c| [c, c]).chain("ff".chars()).collect(),
-        6 => format!("{hex}ff"),
-        8 => hex.to_owned(),
-        _ => return None,
-    };
-    let value = u32::from_str_radix(&long, 16).ok()?;
-    Some(gpui::rgba(value).into())
 }
 
 /// One painted cursor as an effect mod receives it: window pixels, a shape
@@ -423,16 +407,6 @@ mod tests {
             let error = super::parse_output(&answer).expect_err(&answer.to_string());
             assert!(error.contains(mentions), "{answer}: {error}");
         }
-    }
-
-    #[test]
-    fn short_and_long_hex_colors_are_read() {
-        let read = |text: &str| super::parse_color(text).map(super::color_hex);
-        assert_eq!(read("#f80"), Some("#ff8800ff".into()));
-        assert_eq!(read("#ff8800"), Some("#ff8800ff".into()));
-        assert_eq!(read("#ff880040"), Some("#ff880040".into()));
-        assert_eq!(read("ff8800"), None);
-        assert_eq!(read("#ff88"), None);
     }
 
     #[test]
